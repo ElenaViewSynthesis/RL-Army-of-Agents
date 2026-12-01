@@ -16,6 +16,22 @@ file in `recipes/`. Adding a model needs no Python.
 ModelOpt NVFP4 MLPs; attention, embeddings and LM head in BF16. Minimum 69 GB of
 VRAM to load; add KV cache on top for serving. Scale out via multi-node if needed.
 
+**Hardware:** one B300 is needed (`gpu: B300`, `gpu_count: 1`). There is no
+fallback to another GPU type.
+
+**GPU idle time:** a B300 is billed for every second a container is up, including
+idle time. Keep these in mind:
+
+- After the last request the container stays up for `scaledown_window` seconds
+  (300 in this recipe) before Modal stops it. Raising it trades cost for fewer
+  cold starts.
+- A deployed app with no containers costs nothing, but any request to its URL
+  starts a B300 and a cold start of about 3 minutes. Without the `vllm-api-key`
+  secret, that includes requests from anyone who has the URL.
+- Check for running containers with `modal container list`, and run
+  `modal app stop vllm-ripple-65b-preview` when you are done.
+- `max_containers: 1` keeps load from scaling out to several B300s.
+
 ## One-time setup
 
 ```bash
@@ -23,15 +39,20 @@ pip install -e .          # modal, pyyaml, httpx
 modal setup               # authenticate the Modal CLI
 ```
 
-Create the two Modal Secrets the app reads. The key names matter.
+Two Modal Secrets are optional. `serve.py` uses each one if the workspace has
+it and says so at deploy time if it does not. The key names matter.
 
 ```bash
 modal secret create huggingface HF_TOKEN=hf_xxx
 modal secret create vllm-api-key VLLM_API_KEY=<a long random string>
 ```
 
-`VLLM_API_KEY` is the bearer token clients send. Keep a copy; Modal does not
-show secret values again.
+- `huggingface` is used by `download` only. Without it downloads are anonymous,
+  which works for public models and fails for gated or private ones.
+- `vllm-api-key` becomes vLLM's `--api-key`, the bearer token clients send.
+  **Without it the URL is open to anyone who has it**, and every request can
+  start a GPU you pay for. Keep a copy of the key; Modal does not show secret
+  values again. Redeploy after creating or deleting either secret.
 
 ## Download weights
 
@@ -82,7 +103,7 @@ To see the command without deploying: `RECIPE=ripple-65b-preview python serve.py
 ## Smoke test
 
 ```bash
-export VLLM_API_KEY=<the key from the secret>
+export VLLM_API_KEY=<the key from the secret>   # only if vllm-api-key exists
 python scripts/smoke_test.py \
   --url https://<workspace>--vllm-ripple-65b-preview-serve.modal.run \
   --model ripple-65b-preview
@@ -92,6 +113,19 @@ It checks `/health`, `/v1/models`, a chat completion, reasoning output on a hard
 prompt, a tool call with `tool_choice: "auto"`, and prints TTFT and tokens/sec
 for one streamed request. It exits non-zero if any check fails. The first check
 waits for a cold start (up to `--startup-wait` seconds, default 1800).
+
+## Chat from the terminal
+
+```bash
+python scripts/chat.py \
+  --url https://<workspace>--vllm-ripple-65b-preview-serve.modal.run \
+  --model ripple-65b-preview
+```
+
+Type a message and press Enter; replies stream back and the conversation is
+kept for follow-ups. Reasoning is shown dimmed (`--hide-reasoning` turns it
+off). `/reset` clears the conversation, `/system <text>` sets a system prompt,
+`/exit` quits. The first message may wait for a cold start.
 
 ## Stop
 
