@@ -72,7 +72,7 @@ MANAGED_FLAGS = {
     "--max-model-len": "max_model_len",
     "--revision": "revision",
     "--served-model-name": "name",
-    "--api-key": "the vllm-api-key Modal Secret",
+    "--api-key": "the optional vllm-api-key Modal Secret",
     "--host": "serve.py",
     "--port": "serve.py",
 }
@@ -226,7 +226,7 @@ def load_recipe() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build_command(recipe: dict, api_key: str) -> list[str]:
+def build_command(recipe: dict, api_key: str | None) -> list[str]:
     cmd = ["vllm", "serve", recipe["model"], *recipe["vllm_args"]]
     if recipe["features"]["reasoning"]:
         cmd += ["--reasoning-parser", recipe["reasoning_parser"]]
@@ -243,13 +243,16 @@ def build_command(recipe: dict, api_key: str) -> list[str]:
         cmd += ["--revision", recipe["revision"]]
     # The recipe name is the primary alias; the HF repo id keeps working too.
     cmd += ["--served-model-name", recipe["name"], recipe["model"]]
-    cmd += ["--host", "0.0.0.0", "--port", str(PORT), "--api-key", api_key]
+    cmd += ["--host", "0.0.0.0", "--port", str(PORT)]
+    if api_key:
+        cmd += ["--api-key", api_key]
     return cmd
 
 
 def printable_command(cmd: list[str]) -> str:
     redacted = list(cmd)
-    redacted[redacted.index("--api-key") + 1] = "<redacted>"
+    if "--api-key" in redacted:
+        redacted[redacted.index("--api-key") + 1] = "<redacted>"
     return shlex.join(redacted)
 
 
@@ -303,14 +306,33 @@ image = build_image(RECIPE)
 
 hf_cache = modal.Volume.from_name("huggingface-cache", create_if_missing=True)
 vllm_cache = modal.Volume.from_name("vllm-cache", create_if_missing=True)
-hf_secret = modal.Secret.from_name("huggingface", required_keys=["HF_TOKEN"])
-api_key_secret = modal.Secret.from_name("vllm-api-key", required_keys=["VLLM_API_KEY"])
+
+
+def optional_secret(name: str, key: str, without: str) -> list[modal.Secret]:
+    """Attach the Modal Secret `name` if the workspace has it, else go without."""
+    if not modal.is_local() or __name__ == "__main__":
+        return []  # only the deploying machine decides what gets attached
+    secret = modal.Secret.from_name(name, required_keys=[key])
+    try:
+        secret.hydrate()
+    except modal.exception.NotFoundError:
+        print(f"[serve] Modal Secret '{name}' not found: {without}")
+        return []
+    return [secret]
+
+
+hf_secrets = optional_secret(
+    "huggingface", "HF_TOKEN", "downloading anonymously (public models only)."
+)
+api_key_secrets = optional_secret(
+    "vllm-api-key", "VLLM_API_KEY", "the endpoint will accept requests WITHOUT an API key."
+)
 
 
 @app.function(
     image=image,
     volumes={HF_CACHE_DIR: hf_cache},
-    secrets=[hf_secret],
+    secrets=hf_secrets,
     timeout=6 * 60 * 60,
 )
 def download():
@@ -373,7 +395,7 @@ def _report_when_ready(proc: subprocess.Popen) -> None:
     image=image,
     gpu=f"{RECIPE['gpu']}:{RECIPE['gpu_count']}",
     volumes={HF_CACHE_DIR: hf_cache, VLLM_CACHE_DIR: vllm_cache},
-    secrets=[hf_secret, api_key_secret],
+    secrets=api_key_secrets,
     scaledown_window=RECIPE["scaledown_window"],
     max_containers=RECIPE["max_containers"],
     timeout=60 * 60,
@@ -382,8 +404,11 @@ def _report_when_ready(proc: subprocess.Popen) -> None:
 @modal.web_server(port=PORT, startup_timeout=RECIPE["startup_timeout"])
 def serve():
     _require_cached_weights()
-    cmd = build_command(RECIPE, os.environ["VLLM_API_KEY"])
+    api_key = os.environ.get("VLLM_API_KEY")
+    cmd = build_command(RECIPE, api_key)
     print(f"[serve] recipe: {RECIPE['name']}", flush=True)
+    if not api_key:
+        print("[serve] WARNING: no VLLM_API_KEY; the endpoint is unauthenticated", flush=True)
     print(f"[serve] command: {printable_command(cmd)}", flush=True)
     # Offline: a cold start must never download; missing weights fail loudly.
     proc = subprocess.Popen(cmd, env={**os.environ, "HF_HUB_OFFLINE": "1"})
@@ -391,4 +416,4 @@ def serve():
 
 
 if __name__ == "__main__":
-    print(printable_command(build_command(RECIPE, "x")))
+    print(printable_command(build_command(RECIPE, None)))

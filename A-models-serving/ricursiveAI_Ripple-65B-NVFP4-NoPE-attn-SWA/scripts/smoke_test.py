@@ -3,7 +3,7 @@
     python scripts/smoke_test.py --url https://<workspace>--vllm-<recipe>-serve.modal.run \
         --model <recipe name>
 
-The API key comes from --api-key or $VLLM_API_KEY. Exits non-zero if any check
+If the server has an API key, pass --api-key or set $VLLM_API_KEY. Exits non-zero if any check
 fails. The first request wakes the container, so it waits for a cold start.
 """
 
@@ -206,12 +206,10 @@ def main() -> int:
         help="Seconds to wait for a cold start before failing /health",
     )
     args = parser.parse_args()
-    if not args.api_key:
-        parser.error("pass --api-key or set VLLM_API_KEY")
 
     client = httpx.Client(
         base_url=args.url.rstrip("/"),
-        headers={"Authorization": f"Bearer {args.api_key}"},
+        headers={"Authorization": f"Bearer {args.api_key}"} if args.api_key else {},
         timeout=httpx.Timeout(600, connect=30),
         follow_redirects=True,
     )

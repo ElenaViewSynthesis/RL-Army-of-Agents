@@ -70,7 +70,8 @@ vllm serve <model> <vllm_args...>
   [--max-model-len <n>]
   [--revision <sha>]
   --served-model-name <name> <model>
-  --host 0.0.0.0 --port 8000 --api-key <from secret>
+  --host 0.0.0.0 --port 8000
+  [--api-key <from the vllm-api-key secret, if it exists>]
 ```
 
 `RECIPE=<name> python serve.py` prints it without touching Modal.
