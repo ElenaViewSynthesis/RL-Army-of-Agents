@@ -1,0 +1,45 @@
+# Ricursive Ripple-65B Preview (NVFP4) on one B300.
+# Upstream recipe: vllm-project/vllm recipes/models/ricursiveAI/Ripple-65B-Preview.yaml
+# Field reference: recipes/_schema.md
+
+name: ripple-65b-preview
+model: ricursiveAI/Ripple-65B-Preview-NVFP4
+revision: b4b4e36de43b5401f95c8e467cb3d1a355fd1e9f
+
+# First release containing the Ripple model and parsers (vLLM PR #65745).
+vllm_version: "0.34.0"
+min_vllm_version: "0.34.0"
+# Official image rather than pip: see "Base image vs pip" in the README.
+base_image: vllm/vllm-openai:v0.34.0
+
+gpu: B300
+gpu_count: 1
+
+vllm_args:
+  - --tensor-parallel-size
+  - "1"
+
+env: {}
+
+# The model supports 2,097,152 tokens. Raise this only after checking the KV
+# cache headroom vLLM reports at startup.
+max_model_len: 262144
+
+features:
+  reasoning: true
+  tool_calling: true
+  spec_decoding: false
+
+reasoning_parser: ripple
+tool_call_parser: ripple
+
+# DFlash2 drafter. Used only when features.spec_decoding is true.
+spec_decoding_config:
+  method: dflash
+  model: ricursiveAI/Ripple-65B-Preview-DFlash2
+  num_speculative_tokens: 7
+
+scaledown_window: 300
+startup_timeout: 1800
+max_concurrent_inputs: 32
+max_containers: 1
