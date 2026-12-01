@@ -1,0 +1,394 @@
+"""Generic vLLM-on-Modal server, parameterised by a recipe file.
+
+    RECIPE=<name> modal run serve.py::download   # pre-fetch weights into the Volume
+    RECIPE=<name> modal deploy serve.py          # deploy the OpenAI-compatible server
+    RECIPE=<name> python serve.py                # print the resolved command, no Modal
+
+<name> is the stem of a file in recipes/. Adding a model means adding one YAML
+file there; nothing in this module is model-specific. Field reference:
+recipes/_schema.md.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+import modal
+
+RECIPES_DIR = Path(__file__).parent / "recipes"
+HF_CACHE_DIR = "/root/.cache/huggingface"
+VLLM_CACHE_DIR = "/root/.cache/vllm"
+PORT = 8000
+BAKED_RECIPE_ENV = "VLLM_RECIPE_JSON"
+IMPORTED_AT = time.monotonic()
+
+# ---------------------------------------------------------------------------
+# Recipe schema and validation
+# ---------------------------------------------------------------------------
+
+_REQUIRED = object()
+
+# field -> (accepted types, default)
+FIELDS: dict[str, tuple[tuple[type, ...], object]] = {
+    "name": ((str,), _REQUIRED),
+    "model": ((str,), _REQUIRED),
+    "revision": ((str,), None),
+    "vllm_version": ((str,), _REQUIRED),
+    "min_vllm_version": ((str,), None),
+    "base_image": ((str,), None),
+    "torch_backend": ((str,), "auto"),
+    "gpu": ((str,), _REQUIRED),
+    "gpu_count": ((int,), _REQUIRED),
+    "vllm_args": ((list,), []),
+    "env": ((dict,), {}),
+    "max_model_len": ((int,), None),
+    "features": ((dict,), {}),
+    "reasoning_parser": ((str,), None),
+    "tool_call_parser": ((str,), None),
+    "spec_decoding_config": ((dict,), None),
+    "scaledown_window": ((int,), 300),
+    "startup_timeout": ((int,), 1800),
+    "max_concurrent_inputs": ((int,), 32),
+    "max_containers": ((int,), 1),
+}
+
+FEATURES = ("reasoning", "tool_calling", "spec_decoding")
+
+# Flags serve.py sets itself. A recipe must use the dedicated field instead of
+# repeating them in vllm_args, so the resolved command has one source for each.
+MANAGED_FLAGS = {
+    "--reasoning-parser": "features.reasoning + reasoning_parser",
+    "--tool-call-parser": "features.tool_calling + tool_call_parser",
+    "--enable-auto-tool-choice": "features.tool_calling",
+    "--speculative-config": "features.spec_decoding + spec_decoding_config",
+    "--max-model-len": "max_model_len",
+    "--revision": "revision",
+    "--served-model-name": "name",
+    "--api-key": "the vllm-api-key Modal Secret",
+    "--host": "serve.py",
+    "--port": "serve.py",
+}
+
+
+class RecipeError(ValueError):
+    pass
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
+def validate_recipe(raw: object, source: str) -> dict:
+    """Return the recipe with defaults filled in, or raise RecipeError listing
+    every problem found."""
+    if not isinstance(raw, dict):
+        raise RecipeError(f"{source}: recipe must be a YAML mapping")
+
+    errors: list[str] = []
+    unknown = sorted(set(raw) - set(FIELDS))
+    if unknown:
+        errors.append(
+            f"unknown field(s): {', '.join(unknown)} (allowed: {', '.join(FIELDS)})"
+        )
+
+    recipe: dict = {}
+    for field, (types, default) in FIELDS.items():
+        value = raw.get(field)
+        if value is None:
+            if default is _REQUIRED:
+                errors.append(f"missing required field: {field}")
+            recipe[field] = json.loads(json.dumps(default)) if default is not _REQUIRED else None
+            continue
+        if isinstance(value, bool) or not isinstance(value, types):
+            wanted = "/".join(t.__name__ for t in types)
+            errors.append(f"{field}: expected {wanted}, got {type(value).__name__}")
+            value = None
+        recipe[field] = value
+
+    if errors:
+        raise RecipeError(f"{source}: invalid recipe\n  - " + "\n  - ".join(errors))
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", recipe["name"]):
+        errors.append("name: use lowercase letters, digits and hyphens only")
+
+    if not re.fullmatch(r"\d+\.\d+\.\d+", recipe["vllm_version"]):
+        errors.append("vllm_version: pin an exact release such as 0.34.0")
+    elif recipe["min_vllm_version"] and _version_tuple(recipe["vllm_version"]) < _version_tuple(
+        recipe["min_vllm_version"]
+    ):
+        errors.append(
+            f"vllm_version {recipe['vllm_version']} is below min_vllm_version "
+            f"{recipe['min_vllm_version']}"
+        )
+
+    if recipe["gpu_count"] < 1:
+        errors.append("gpu_count: must be at least 1")
+    if ":" in recipe["gpu"]:
+        errors.append("gpu: give the GPU type only; the count goes in gpu_count")
+
+    args = []
+    for item in recipe["vllm_args"]:
+        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+            errors.append(f"vllm_args: every item must be a string or number, got {item!r}")
+            continue
+        args.append(str(item))
+    recipe["vllm_args"] = args
+    for arg in args:
+        flag = arg.split("=", 1)[0]
+        if flag in MANAGED_FLAGS:
+            errors.append(f"vllm_args: {flag} is set from {MANAGED_FLAGS[flag]}; remove it")
+    for flag in ("--tensor-parallel-size", "-tp"):
+        if flag in args[:-1]:
+            tp = args[args.index(flag) + 1]
+            if tp != str(recipe["gpu_count"]):
+                errors.append(f"vllm_args: {flag} {tp} does not match gpu_count {recipe['gpu_count']}")
+
+    for key, value in recipe["env"].items():
+        if not isinstance(key, str) or isinstance(value, (dict, list)) or value is None:
+            errors.append(f"env: {key!r} must map a string to a scalar")
+    recipe["env"] = {str(k): str(v) for k, v in recipe["env"].items()}
+
+    features = recipe["features"]
+    unknown_features = sorted(set(features) - set(FEATURES))
+    if unknown_features:
+        errors.append(
+            f"features: unknown key(s): {', '.join(map(str, unknown_features))} "
+            f"(allowed: {', '.join(FEATURES)})"
+        )
+    for feature in FEATURES:
+        if not isinstance(features.get(feature, False), bool):
+            errors.append(f"features.{feature}: expected true or false")
+    recipe["features"] = {f: features.get(f, False) is True for f in FEATURES}
+
+    if recipe["features"]["reasoning"] and not recipe["reasoning_parser"]:
+        errors.append("features.reasoning is on but reasoning_parser is not set")
+    if recipe["features"]["tool_calling"] and not recipe["tool_call_parser"]:
+        errors.append("features.tool_calling is on but tool_call_parser is not set")
+    if recipe["features"]["spec_decoding"] and not recipe["spec_decoding_config"]:
+        errors.append("features.spec_decoding is on but spec_decoding_config is not set")
+
+    for field in ("scaledown_window", "startup_timeout", "max_concurrent_inputs", "max_containers"):
+        if recipe[field] < 1:
+            errors.append(f"{field}: must be at least 1")
+    if recipe["max_model_len"] is not None and recipe["max_model_len"] < 1:
+        errors.append("max_model_len: must be at least 1")
+
+    if errors:
+        raise RecipeError(f"{source}: invalid recipe\n  - " + "\n  - ".join(errors))
+    return recipe
+
+
+def load_recipe() -> dict:
+    """Read and validate the recipe named by $RECIPE.
+
+    Inside a Modal container the recipe files are not present; the validated
+    recipe was baked into the image as JSON at deploy time, so the container
+    always runs exactly what was deployed.
+    """
+    if not modal.is_local() and os.environ.get(BAKED_RECIPE_ENV):
+        return json.loads(os.environ[BAKED_RECIPE_ENV])
+
+    import yaml
+
+    available = sorted(p.stem for p in RECIPES_DIR.glob("*.yaml") if not p.stem.startswith("_"))
+    name = os.environ.get("RECIPE")
+    if not name:
+        raise SystemExit(
+            "RECIPE is not set. Use: RECIPE=<name> modal deploy serve.py\n"
+            f"Available recipes: {', '.join(available) or '(none)'}"
+        )
+    path = RECIPES_DIR / f"{name}.yaml"
+    if not path.is_file():
+        raise SystemExit(
+            f"No recipe at {path}.\nAvailable recipes: {', '.join(available) or '(none)'}"
+        )
+    try:
+        recipe = validate_recipe(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
+        if recipe["name"] != name:
+            raise RecipeError(
+                f"{path}: name is {recipe['name']!r} but the file is {name}.yaml; they must match"
+            )
+    except RecipeError as exc:
+        raise SystemExit(str(exc)) from None
+    return recipe
+
+
+# ---------------------------------------------------------------------------
+# Recipe -> vllm serve command
+# ---------------------------------------------------------------------------
+
+
+def build_command(recipe: dict, api_key: str) -> list[str]:
+    cmd = ["vllm", "serve", recipe["model"], *recipe["vllm_args"]]
+    if recipe["features"]["reasoning"]:
+        cmd += ["--reasoning-parser", recipe["reasoning_parser"]]
+    if recipe["features"]["tool_calling"]:
+        cmd += ["--enable-auto-tool-choice", "--tool-call-parser", recipe["tool_call_parser"]]
+    if recipe["features"]["spec_decoding"]:
+        cmd += [
+            "--speculative-config",
+            json.dumps(recipe["spec_decoding_config"], separators=(",", ":")),
+        ]
+    if recipe["max_model_len"] is not None:
+        cmd += ["--max-model-len", str(recipe["max_model_len"])]
+    if recipe["revision"]:
+        cmd += ["--revision", recipe["revision"]]
+    # The recipe name is the primary alias; the HF repo id keeps working too.
+    cmd += ["--served-model-name", recipe["name"], recipe["model"]]
+    cmd += ["--host", "0.0.0.0", "--port", str(PORT), "--api-key", api_key]
+    return cmd
+
+
+def printable_command(cmd: list[str]) -> str:
+    redacted = list(cmd)
+    redacted[redacted.index("--api-key") + 1] = "<redacted>"
+    return shlex.join(redacted)
+
+
+def repos_to_download(recipe: dict) -> list[tuple[str, str | None]]:
+    repos = [(recipe["model"], recipe["revision"])]
+    if recipe["features"]["spec_decoding"] and recipe["spec_decoding_config"].get("model"):
+        repos.append((recipe["spec_decoding_config"]["model"], None))
+    return repos
+
+
+# ---------------------------------------------------------------------------
+# Modal app
+# ---------------------------------------------------------------------------
+
+RECIPE = load_recipe()
+
+
+def build_image(recipe: dict) -> modal.Image:
+    if recipe["base_image"]:
+        # Official vLLM image: vLLM, torch, CUDA libraries and FlashInfer
+        # kernels are already installed and matched to each other. It ships
+        # `python3` only, and Modal needs `python` on PATH, hence the symlink.
+        image = (
+            modal.Image.from_registry(
+                recipe["base_image"],
+                setup_dockerfile_commands=[
+                    "RUN command -v python || ln -sf $(command -v python3) /usr/local/bin/python"
+                ],
+            )
+            .entrypoint([])
+            .uv_pip_install("hf_transfer")
+        )
+    else:
+        image = modal.Image.debian_slim(python_version="3.12").uv_pip_install(
+            f"vllm=={recipe['vllm_version']}",
+            "hf_transfer",
+            extra_options=f"--torch-backend {recipe['torch_backend']}",
+        )
+    return image.env(
+        {
+            "HF_HUB_ENABLE_HF_TRANSFER": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            **recipe["env"],
+            BAKED_RECIPE_ENV: json.dumps(recipe),
+        }
+    )
+
+
+app = modal.App(f"vllm-{RECIPE['name']}")
+image = build_image(RECIPE)
+
+hf_cache = modal.Volume.from_name("huggingface-cache", create_if_missing=True)
+vllm_cache = modal.Volume.from_name("vllm-cache", create_if_missing=True)
+hf_secret = modal.Secret.from_name("huggingface", required_keys=["HF_TOKEN"])
+api_key_secret = modal.Secret.from_name("vllm-api-key", required_keys=["VLLM_API_KEY"])
+
+
+@app.function(
+    image=image,
+    volumes={HF_CACHE_DIR: hf_cache},
+    secrets=[hf_secret],
+    timeout=6 * 60 * 60,
+)
+def download():
+    """Fetch the recipe's weights into the Volume. Runs on CPU."""
+    from huggingface_hub import snapshot_download
+
+    for repo, revision in repos_to_download(RECIPE):
+        print(f"Downloading {repo} @ {revision or 'main'} ...", flush=True)
+        path = snapshot_download(repo, revision=revision)
+        size = sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
+        print(f"  {path} ({size / 1e9:.1f} GB)", flush=True)
+    hf_cache.commit()
+    print("Weights committed to the huggingface-cache Volume.")
+
+
+def _require_cached_weights() -> None:
+    from huggingface_hub import snapshot_download
+
+    for repo, revision in repos_to_download(RECIPE):
+        try:
+            snapshot_download(repo, revision=revision, local_files_only=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"{repo} @ {revision or 'main'} is not in the huggingface-cache Volume. "
+                f"Run: RECIPE={RECIPE['name']} modal run serve.py::download"
+            ) from exc
+
+
+def _report_when_ready(proc: subprocess.Popen) -> None:
+    """Log cold-start time and GPU memory once vLLM answers /health."""
+    while proc.poll() is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=5) as resp:
+                if resp.status == 200:
+                    break
+        except Exception:
+            time.sleep(2)
+    else:
+        print(f"[serve] vllm exited with code {proc.returncode} before becoming healthy", flush=True)
+        return
+    print(
+        f"[serve] READY: vLLM healthy {time.monotonic() - IMPORTED_AT:.0f}s after container start",
+        flush=True,
+    )
+    smi = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,memory.used,memory.free,memory.total",
+            "--format=csv",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    # vLLM pre-allocates the KV cache, so memory.used includes it. The weights
+    # alone are in vLLM's own "Model loading took ... GiB" log line.
+    print(f"[serve] GPU memory after load:\n{smi.stdout or smi.stderr}", flush=True)
+
+
+@app.function(
+    image=image,
+    gpu=f"{RECIPE['gpu']}:{RECIPE['gpu_count']}",
+    volumes={HF_CACHE_DIR: hf_cache, VLLM_CACHE_DIR: vllm_cache},
+    secrets=[hf_secret, api_key_secret],
+    scaledown_window=RECIPE["scaledown_window"],
+    max_containers=RECIPE["max_containers"],
+    timeout=60 * 60,
+)
+@modal.concurrent(max_inputs=RECIPE["max_concurrent_inputs"])
+@modal.web_server(port=PORT, startup_timeout=RECIPE["startup_timeout"])
+def serve():
+    _require_cached_weights()
+    cmd = build_command(RECIPE, os.environ["VLLM_API_KEY"])
+    print(f"[serve] recipe: {RECIPE['name']}", flush=True)
+    print(f"[serve] command: {printable_command(cmd)}", flush=True)
+    # Offline: a cold start must never download; missing weights fail loudly.
+    proc = subprocess.Popen(cmd, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+    threading.Thread(target=_report_when_ready, args=(proc,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    print(printable_command(build_command(RECIPE, "x")))
