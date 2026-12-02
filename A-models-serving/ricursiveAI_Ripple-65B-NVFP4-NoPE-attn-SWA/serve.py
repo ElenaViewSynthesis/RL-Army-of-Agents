@@ -4,6 +4,15 @@
     RECIPE=<name> modal deploy serve.py          # deploy the OpenAI-compatible server
     RECIPE=<name> python serve.py                # print the resolved command, no Modal
 
+The model is split across every GPU in the container with tensor parallelism:
+--tensor-parallel-size is always the GPU count. Set GPU_COUNT=<n> next to RECIPE
+to override the recipe's gpu_count for one deploy.
+
+For more throughput, run several identical replicas: each is its own container
+with its own GPUs and vLLM server, and Modal spreads requests across them. The
+recipe's max_containers caps the replica count; REPLICAS=<n> overrides it for
+one deploy.
+
 <name> is the stem of a file in recipes/. Adding a model means adding one YAML
 file there; nothing in this module is model-specific. Field reference:
 recipes/_schema.md.
@@ -57,6 +66,8 @@ FIELDS: dict[str, tuple[tuple[type, ...], object]] = {
     "scaledown_window": ((int,), 300),
     "startup_timeout": ((int,), 1800),
     "max_concurrent_inputs": ((int,), 32),
+    "target_concurrent_inputs": ((int,), None),
+    "min_containers": ((int,), 0),
     "max_containers": ((int,), 1),
 }
 
@@ -65,6 +76,8 @@ FEATURES = ("reasoning", "tool_calling", "spec_decoding")
 # Flags serve.py sets itself. A recipe must use the dedicated field instead of
 # repeating them in vllm_args, so the resolved command has one source for each.
 MANAGED_FLAGS = {
+    "--tensor-parallel-size": "gpu_count",
+    "-tp": "gpu_count",
     "--reasoning-parser": "features.reasoning + reasoning_parser",
     "--tool-call-parser": "features.tool_calling + tool_call_parser",
     "--enable-auto-tool-choice": "features.tool_calling",
@@ -145,11 +158,6 @@ def validate_recipe(raw: object, source: str) -> dict:
         flag = arg.split("=", 1)[0]
         if flag in MANAGED_FLAGS:
             errors.append(f"vllm_args: {flag} is set from {MANAGED_FLAGS[flag]}; remove it")
-    for flag in ("--tensor-parallel-size", "-tp"):
-        if flag in args[:-1]:
-            tp = args[args.index(flag) + 1]
-            if tp != str(recipe["gpu_count"]):
-                errors.append(f"vllm_args: {flag} {tp} does not match gpu_count {recipe['gpu_count']}")
 
     for key, value in recipe["env"].items():
         if not isinstance(key, str) or isinstance(value, (dict, list)) or value is None:
@@ -180,6 +188,16 @@ def validate_recipe(raw: object, source: str) -> dict:
             errors.append(f"{field}: must be at least 1")
     if recipe["max_model_len"] is not None and recipe["max_model_len"] < 1:
         errors.append("max_model_len: must be at least 1")
+    if not 0 <= recipe["min_containers"] <= recipe["max_containers"]:
+        errors.append(
+            f"min_containers: must be between 0 and max_containers ({recipe['max_containers']})"
+        )
+    target = recipe["target_concurrent_inputs"]
+    if target is not None and not 1 <= target <= recipe["max_concurrent_inputs"]:
+        errors.append(
+            "target_concurrent_inputs: must be between 1 and max_concurrent_inputs "
+            f"({recipe['max_concurrent_inputs']})"
+        )
 
     if errors:
         raise RecipeError(f"{source}: invalid recipe\n  - " + "\n  - ".join(errors))
@@ -210,8 +228,16 @@ def load_recipe() -> dict:
         raise SystemExit(
             f"No recipe at {path}.\nAvailable recipes: {', '.join(available) or '(none)'}"
         )
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # One-deploy overrides: GPU_COUNT -> gpu_count, REPLICAS -> max_containers.
+    for variable, field in (("GPU_COUNT", "gpu_count"), ("REPLICAS", "max_containers")):
+        value = os.environ.get(variable)
+        if value and isinstance(raw, dict):
+            if not value.isdigit():
+                raise SystemExit(f"{variable} must be a whole number, got {value!r}")
+            raw[field] = int(value)
     try:
-        recipe = validate_recipe(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
+        recipe = validate_recipe(raw, str(path))
         if recipe["name"] != name:
             raise RecipeError(
                 f"{path}: name is {recipe['name']!r} but the file is {name}.yaml; they must match"
@@ -227,7 +253,9 @@ def load_recipe() -> dict:
 
 
 def build_command(recipe: dict, api_key: str | None) -> list[str]:
-    cmd = ["vllm", "serve", recipe["model"], *recipe["vllm_args"]]
+    # Single-node tensor parallelism: one shard of the model per local GPU.
+    cmd = ["vllm", "serve", recipe["model"], "--tensor-parallel-size", str(recipe["gpu_count"])]
+    cmd += recipe["vllm_args"]
     if recipe["features"]["reasoning"]:
         cmd += ["--reasoning-parser", recipe["reasoning_parser"]]
     if recipe["features"]["tool_calling"]:
@@ -254,6 +282,22 @@ def printable_command(cmd: list[str]) -> str:
     if "--api-key" in redacted:
         redacted[redacted.index("--api-key") + 1] = "<redacted>"
     return shlex.join(redacted)
+
+
+def describe_scaling(recipe: dict) -> str:
+    replicas = (
+        f"{recipe['min_containers']}-{recipe['max_containers']}"
+        if recipe["min_containers"] != recipe["max_containers"]
+        else str(recipe["max_containers"])
+    )
+    per_replica = f"{recipe['gpu_count']} x {recipe['gpu']} (TP{recipe['gpu_count']})"
+    peak = recipe["gpu_count"] * recipe["max_containers"]
+    target = recipe["target_concurrent_inputs"] or recipe["max_concurrent_inputs"]
+    return (
+        f"replicas: {replicas}, each {per_replica}; up to {peak} x {recipe['gpu']} at peak; "
+        f"a new replica starts above {target} concurrent requests per replica "
+        f"(hard limit {recipe['max_concurrent_inputs']})"
+    )
 
 
 def repos_to_download(recipe: dict) -> list[tuple[str, str | None]]:
@@ -389,6 +433,13 @@ def _report_when_ready(proc: subprocess.Popen) -> None:
     # vLLM pre-allocates the KV cache, so memory.used includes it. The weights
     # alone are in vLLM's own "Model loading took ... GiB" log line.
     print(f"[serve] GPU memory after load:\n{smi.stdout or smi.stderr}", flush=True)
+    if RECIPE["gpu_count"] > 1:
+        # Tensor parallelism exchanges activations between GPUs in every layer;
+        # this shows whether they are joined by NVLink or only by PCIe.
+        nvlink = subprocess.run(
+            ["nvidia-smi", "nvlink", "--status"], capture_output=True, text=True
+        )
+        print(f"[serve] NVLink status:\n{nvlink.stdout or nvlink.stderr}", flush=True)
 
 
 @app.function(
@@ -397,10 +448,16 @@ def _report_when_ready(proc: subprocess.Popen) -> None:
     volumes={HF_CACHE_DIR: hf_cache, VLLM_CACHE_DIR: vllm_cache},
     secrets=api_key_secrets,
     scaledown_window=RECIPE["scaledown_window"],
+    # Replication: Modal runs between min and max identical containers and
+    # spreads requests across them, adding one when the others are busy.
+    min_containers=RECIPE["min_containers"],
     max_containers=RECIPE["max_containers"],
     timeout=60 * 60,
 )
-@modal.concurrent(max_inputs=RECIPE["max_concurrent_inputs"])
+@modal.concurrent(
+    max_inputs=RECIPE["max_concurrent_inputs"],
+    target_inputs=RECIPE["target_concurrent_inputs"],
+)
 @modal.web_server(port=PORT, startup_timeout=RECIPE["startup_timeout"])
 def serve():
     _require_cached_weights()
@@ -417,3 +474,4 @@ def serve():
 
 if __name__ == "__main__":
     print(printable_command(build_command(RECIPE, None)))
+    print(describe_scaling(RECIPE))

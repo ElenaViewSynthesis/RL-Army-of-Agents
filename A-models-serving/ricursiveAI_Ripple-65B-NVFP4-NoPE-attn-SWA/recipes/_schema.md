@@ -26,13 +26,13 @@ type. Files whose name starts with `_` are not recipes.
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `gpu` | string | yes | Modal GPU type, e.g. `B300`, `H200`, `L40S`. Type only, no `:n`. |
-| `gpu_count` | integer | yes | GPUs per container. If `vllm_args` sets `--tensor-parallel-size`, it must match. |
+| `gpu_count` | integer | yes | GPUs per container, all on one machine. Also the tensor-parallel size: `serve.py` always passes `--tensor-parallel-size <gpu_count>`, so the model is split across every GPU. `GPU_COUNT=<n>` in the environment overrides it for one deploy. Modal allows up to 8 for most GPU types. |
 
 ## vLLM arguments
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| `vllm_args` | list | no | Passed to `vllm serve` verbatim, in order, right after the model id. |
+| `vllm_args` | list | no | Passed to `vllm serve` verbatim, in order, right after `--tensor-parallel-size`. |
 | `env` | mapping | no | Environment variables set in the container. |
 | `max_model_len` | integer | no | Appended as `--max-model-len` when set. |
 | `features.reasoning` | boolean | no | `true` adds `--reasoning-parser <reasoning_parser>`. |
@@ -45,7 +45,7 @@ type. Files whose name starts with `_` are not recipes.
 Features default to `false`.
 
 These flags are owned by the fields above or by `serve.py`, and are rejected in
-`vllm_args`: `--reasoning-parser`, `--tool-call-parser`,
+`vllm_args`: `--tensor-parallel-size` / `-tp`, `--reasoning-parser`, `--tool-call-parser`,
 `--enable-auto-tool-choice`, `--speculative-config`, `--max-model-len`,
 `--revision`, `--served-model-name`, `--api-key`, `--host`, `--port`.
 
@@ -55,15 +55,17 @@ These flags are owned by the fields above or by `serve.py`, and are rejected in
 |---|---|---|---|
 | `scaledown_window` | integer | 300 | Seconds an idle container stays up before Modal stops it. |
 | `startup_timeout` | integer | 1800 | Seconds allowed from container start until vLLM listens on port 8000. |
-| `max_concurrent_inputs` | integer | 32 | Requests one container handles at once. |
-| `max_containers` | integer | 1 | Upper bound on containers. Raise it to let Modal scale out under load. |
+| `max_concurrent_inputs` | integer | 32 | Most requests one replica handles at once. Beyond this, requests queue or go to another replica. |
+| `target_concurrent_inputs` | integer | unset | Concurrency per replica the autoscaler aims for. When replicas are above it, Modal starts another, up to `max_containers`; a replica can still burst to `max_concurrent_inputs`. Unset means scale only at `max_concurrent_inputs`. |
+| `min_containers` | integer | 0 | Replicas kept running even with no traffic. Removes cold starts and is billed around the clock. |
+| `max_containers` | integer | 1 | Most replicas Modal may run. Each replica is a full copy: its own `gpu_count` GPUs and its own vLLM server. `REPLICAS=<n>` in the environment overrides it for one deploy. |
 
 ## Resolved command
 
 Arguments are assembled in this order:
 
 ```
-vllm serve <model> <vllm_args...>
+vllm serve <model> --tensor-parallel-size <gpu_count> <vllm_args...>
   [--reasoning-parser <reasoning_parser>]
   [--enable-auto-tool-choice --tool-call-parser <tool_call_parser>]
   [--speculative-config <json>]

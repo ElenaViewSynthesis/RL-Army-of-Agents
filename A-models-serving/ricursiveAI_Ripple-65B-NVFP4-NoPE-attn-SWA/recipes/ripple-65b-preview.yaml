@@ -12,12 +12,12 @@ min_vllm_version: "0.34.0"
 # Official image rather than pip: see "Base image vs pip" in the README.
 base_image: vllm/vllm-openai:v0.34.0
 
+# The model is split across all GPUs: --tensor-parallel-size follows gpu_count.
+# Override for one deploy with GPU_COUNT=<n>.
 gpu: B300
 gpu_count: 1
 
-vllm_args:
-  - --tensor-parallel-size
-  - "1"
+vllm_args: []
 
 env: {}
 
