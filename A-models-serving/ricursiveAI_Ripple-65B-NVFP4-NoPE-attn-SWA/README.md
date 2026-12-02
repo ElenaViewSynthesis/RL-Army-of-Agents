@@ -24,6 +24,21 @@ VRAM to load; add KV cache on top for serving. Scale out via multi-node if neede
 fallback to another GPU type. More B300s can be added at deploy time; see
 "Tensor parallel across GPUs".
 
+**Default context and KV cache:** both recipes default to a 262,144-token
+context (`max_model_len`). KV cache is the GPU memory left after the weights; it
+costs about 97 KiB per token, so one full 262,144-token request needs about
+24.3 GiB.
+
+| Recipe | Default context | KV cache | Tokens it holds | Full-length requests at once |
+|---|---|---|---|---|
+| `ripple-65b-preview` (1 × B300) | 262,144 | 193.1 GiB (measured) | 2,086,011 | 7.96 |
+| `ripple-65b-preview-h100x2` (2 × H100) | 262,144 | about 83.7 GiB (estimate) | about 900,000 | about 3.4 |
+
+The model itself supports 2,097,152 tokens. The B300 falls about 11,000 tokens
+short of holding that in one request. Other context lengths for the two-H100
+recipe are listed as commented-out options in its recipe file. vLLM prints the
+real figure at startup as "GPU KV cache size".
+
 **GPU idle time:** a B300 is billed for every second a container is up, including
 idle time. Keep these in mind:
 
