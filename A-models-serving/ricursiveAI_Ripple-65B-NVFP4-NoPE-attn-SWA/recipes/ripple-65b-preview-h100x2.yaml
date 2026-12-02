@@ -28,9 +28,35 @@ vllm_args: []
 
 env: {}
 
-# The model supports 2,097,152 tokens. Raise this only after checking the KV
-# cache headroom vLLM reports at startup; two H100s have far less than a B300.
-max_model_len: 262144
+# Context length options. The model supports 2,097,152 tokens; what fits depends
+# on the KV cache left after the weights.
+#
+# These are ESTIMATES scaled from the B300 run, not H100 measurements:
+#   - KV cache costs about 97 KiB per token of context.
+#   - Each H100 has about 79.6 GiB. Weights take 54.5 GiB in total, and each GPU
+#     loses about 10.5 GiB to activations and CUDA graphs.
+#   - One H100 keeps about 14.6 GiB for KV cache (about 158,000 tokens), so it
+#     can't hold the 262,144-token context. Two H100s keep about 83.7 GiB,
+#     room for about 900,000 tokens.
+# Check vLLM's "GPU KV cache size" line at startup before trusting any of them.
+#
+# To switch, comment out the active max_model_len and uncomment one option. The
+# last two also need gpu_count changed above (or GPU_COUNT=<n> at deploy time).
+#
+# "Requests" is how many full-length requests fit in the KV cache at once.
+#
+#   Option                    KV per request   2 x H100 holds
+# max_model_len: 131072     # 12.1 GiB         6.9 requests
+max_model_len: 262144       # 24.3 GiB         3.4 requests   (active)
+# max_model_len: 524288     # 48.5 GiB         1.7 requests
+# max_model_len: 786432     # 72.8 GiB         1.1 requests, near the limit
+#
+# Beyond two H100s:
+# max_model_len: 1048576    # 97.1 GiB         needs gpu_count: 3 (about 153 GiB of KV cache)
+# max_model_len: 2097152    # 194.1 GiB        needs gpu_count: 4 (about 222 GiB of KV cache)
+#
+# On a single H100 (gpu_count: 1), only this fits:
+# max_model_len: 131072     # 12.1 GiB         1.2 requests
 
 features:
   reasoning: true
