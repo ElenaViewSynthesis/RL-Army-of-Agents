@@ -1,0 +1,61 @@
+# Inkling 2 Small (NVFP4) on four B200s: TP4 attention, EP4 experts.
+#
+# The Modal equivalent of one GB200 tray (4 Blackwell GPUs, TP4), the
+# configuration upstream verified with DSpark and the reasoning parser for
+# contexts up to 262,144 tokens. Modal has no GB200 type; a B200 is the same
+# Blackwell GPU with 180 GB instead of 186 GB. NOT YET DEPLOYED OR TESTED here.
+#
+# Upstream recipe: https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small
+# Field reference: recipes/_schema.md
+
+name: inkling-2-small-b200-tp4
+model: thinkingmachines/Inkling-2-Small
+revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+
+# Model support lands in vLLM 0.35.0, not yet released: use the nightly image.
+# Pin a digest (vllm/vllm-openai@sha256:...) once a build is known to work.
+vllm_version: nightly
+min_vllm_version: "0.35.0"
+base_image: vllm/vllm-openai:nightly
+
+gpu: B200
+gpu_count: 4
+
+vllm_args:
+  - --max-num-seqs
+  - "256"
+  - --enable-batch-sharded-sampling
+
+env: {}
+
+# Memory (ESTIMATES, check vLLM's "GPU KV cache size" line at startup):
+#   - Weights are 393.5 GB, about 98 GB per GPU at TP4.
+#   - Upstream: a 1,048,576-token request needs 64.47 GiB of KV cache per GPU
+#     at TP4, more than a 4-GPU Blackwell node has left, so 1M needs TP8.
+#   - That scales to about 16.1 GiB per GPU for 262,144 tokens; a B200 keeps
+#     roughly 45-50 GiB for KV cache, so about 3 full-length requests at once.
+#
+# max_model_len: 131072     # about 8.1 GiB per GPU, about 6 full-length requests
+max_model_len: 262144       # about 16.1 GiB per GPU (active, upstream value)
+
+features:
+  reasoning: true
+  tool_calling: false   # opt-in upstream: the parser is unit-tested, not benchmarked end to end
+  spec_decoding: true
+
+reasoning_parser: inkling
+tool_call_parser: inkling
+
+# DSpark ships in the main checkpoint (mtp.safetensors), so no model is named.
+# Probabilistic drafting: greedy drafting accepts 15-25% fewer tokens at
+# temperature 1.0 (upstream).
+spec_decoding_config:
+  method: dspark
+  num_speculative_tokens: 7
+  draft_sample_method: probabilistic
+
+# A cold start loads about 394 GB from the Volume; allow up to an hour.
+scaledown_window: 600
+startup_timeout: 3600
+max_concurrent_inputs: 64
+max_containers: 1

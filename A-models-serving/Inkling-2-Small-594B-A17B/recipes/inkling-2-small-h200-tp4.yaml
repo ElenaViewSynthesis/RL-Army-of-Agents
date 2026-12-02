@@ -1,0 +1,54 @@
+# Inkling 2 Small (NVFP4) on four H200s: TP4 attention, EP4 experts.
+#
+# Upstream's default configuration, measured with DSpark and the reasoning
+# parser: GSM8K 0.977 (0-shot, chat), DSpark acceptance length 4.5. Hopper has
+# no native FP4, so this is slower per GPU than the B200 recipes. NOT YET
+# DEPLOYED OR TESTED here.
+#
+# Upstream recipe: https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small
+# Field reference: recipes/_schema.md
+
+name: inkling-2-small-h200-tp4
+model: thinkingmachines/Inkling-2-Small
+revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+
+# Model support lands in vLLM 0.35.0, not yet released: use the nightly image.
+vllm_version: nightly
+min_vllm_version: "0.35.0"
+base_image: vllm/vllm-openai:nightly
+
+gpu: H200
+gpu_count: 4
+
+vllm_args:
+  - --max-num-seqs
+  - "256"
+  - --enable-batch-sharded-sampling
+
+env: {}
+
+# Memory (ESTIMATES, check vLLM's "GPU KV cache size" line at startup):
+#   - 4 x 141 GB = 564 GB, just above the model card's 500 GB minimum.
+#   - Weights take about 98 GB per GPU, leaving roughly 15-20 GiB per H200
+#     for KV cache, so 131,072 tokens (about 8.1 GiB per GPU) is upstream's
+#     choice and 262,144 likely does not fit.
+max_model_len: 131072       # upstream value (active)
+
+features:
+  reasoning: true
+  tool_calling: false   # opt-in upstream: the parser is unit-tested, not benchmarked end to end
+  spec_decoding: true
+
+reasoning_parser: inkling
+tool_call_parser: inkling
+
+# DSpark ships in the main checkpoint (mtp.safetensors), so no model is named.
+spec_decoding_config:
+  method: dspark
+  num_speculative_tokens: 7
+  draft_sample_method: probabilistic
+
+scaledown_window: 600
+startup_timeout: 3600
+max_concurrent_inputs: 64
+max_containers: 1

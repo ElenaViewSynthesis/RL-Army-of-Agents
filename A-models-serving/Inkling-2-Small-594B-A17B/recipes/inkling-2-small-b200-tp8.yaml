@@ -1,0 +1,61 @@
+# Inkling 2 Small (NVFP4) on eight B200s: TP8 attention, EP8 experts, full
+# 1,048,576-token context.
+#
+# Stand-in for upstream's two GB200 trays (2 x 4 GPUs, TP8 across nodes), the
+# configuration verified for the full 1M context. Modal cannot run that one: it
+# has no GB200 type and only builds clusters from full 8-GPU nodes. This recipe
+# keeps the TP8 shape on one 8 x B200 machine, so all traffic stays on NVLink
+# instead of crossing nodes. NOT YET DEPLOYED OR TESTED; not an upstream config.
+#
+# Upstream recipe: https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small
+# Field reference: recipes/_schema.md
+
+name: inkling-2-small-b200-tp8
+model: thinkingmachines/Inkling-2-Small
+revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+
+# Model support lands in vLLM 0.35.0, not yet released: use the nightly image.
+vllm_version: nightly
+min_vllm_version: "0.35.0"
+base_image: vllm/vllm-openai:nightly
+
+gpu: B200
+gpu_count: 8
+
+# Upstream's two-node TP8 commands leave out these two flags; its single-node
+# commands use them. They are kept here because this is a single node.
+vllm_args:
+  - --max-num-seqs
+  - "256"
+  - --enable-batch-sharded-sampling
+
+env: {}
+
+# Memory (ESTIMATES, check vLLM's "GPU KV cache size" line at startup):
+#   - Weights are 393.5 GB, about 49 GB per GPU at TP8, leaving roughly
+#     95 GiB per B200 for KV cache.
+#   - Upstream gives 64.47 GiB per GPU for one 1M-token request at TP4. At TP8
+#     each GPU holds half the KV heads, so expect about half that: 1 to 3
+#     full-length 1M requests at once.
+#
+max_model_len: 1048576      # full context (active)
+# max_model_len: 524288     # if startup reports too little KV cache for 1M
+
+features:
+  reasoning: true
+  tool_calling: false   # opt-in upstream: the parser is unit-tested, not benchmarked end to end
+  spec_decoding: true
+
+reasoning_parser: inkling
+tool_call_parser: inkling
+
+# DSpark ships in the main checkpoint (mtp.safetensors), so no model is named.
+spec_decoding_config:
+  method: dspark
+  num_speculative_tokens: 7
+  draft_sample_method: probabilistic
+
+scaledown_window: 600
+startup_timeout: 3600
+max_concurrent_inputs: 64
+max_containers: 1
