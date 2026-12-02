@@ -28,23 +28,78 @@ idle time. Keep these in mind:
 - A deployed app with no containers costs nothing, but any request to its URL
   starts a B300 and a cold start of about 3 minutes. Without the `vllm-api-key`
   secret, that includes requests from anyone who has the URL.
-- Check for running containers with `modal container list`, and run
-  `modal app stop vllm-ripple-65b-preview` when you are done.
+- Check for running containers with `python -m modal container list`, and run
+  `python -m modal app stop vllm-ripple-65b-preview` when you are done.
 - `max_containers: 1` keeps load from scaling out to several B300s.
+
+**Deploy on a B300, start to finish.** Open a bash terminal in this folder and
+paste the commands one at a time.
+
+Install dependencies:
+
+```bash
+pip install -e .
+```
+
+Log in to Modal:
+
+```bash
+python -m modal setup
+```
+
+Download the weights (57 GB, CPU only, needed once):
+
+```bash
+RECIPE=ripple-65b-preview python -m modal run serve.py::download
+```
+
+Deploy the app (prints the URL, does not start a GPU yet):
+
+```bash
+RECIPE=ripple-65b-preview python -m modal deploy serve.py
+```
+
+Run the smoke test (the first request starts the B300, about 3 minutes):
+
+```bash
+python scripts/smoke_test.py --url https://<workspace>--vllm-ripple-65b-preview-serve.us-east.modal.run --model ripple-65b-preview
+```
+
+Read the startup logs:
+
+```bash
+python -m modal app logs vllm-ripple-65b-preview
+```
+
+Check whether a B300 is still running:
+
+```bash
+python -m modal container list
+```
+
+Stop the app when you are done:
+
+```bash
+python -m modal app stop vllm-ripple-65b-preview
+```
 
 ## One-time setup
 
 ```bash
-pip install -e .          # modal, pyyaml, httpx
-modal setup               # authenticate the Modal CLI
+pip install -e .         # modal, pyyaml, httpx
+python -m modal setup    # authenticate the Modal CLI
 ```
+
+Commands here use `python -m modal` rather than a bare `modal`, so Modal runs in
+the same Python environment that has this project's dependencies. A separately
+installed `modal` command may lack PyYAML and fail to load recipes.
 
 Two Modal Secrets are optional. `serve.py` uses each one if the workspace has
 it and says so at deploy time if it does not. The key names matter.
 
 ```bash
-modal secret create huggingface HF_TOKEN=hf_xxx
-modal secret create vllm-api-key VLLM_API_KEY=<a long random string>
+python -m modal secret create huggingface HF_TOKEN=hf_xxx
+python -m modal secret create vllm-api-key VLLM_API_KEY=<a long random string>
 ```
 
 - `huggingface` is used by `download` only. Without it downloads are anonymous,
@@ -57,7 +112,7 @@ modal secret create vllm-api-key VLLM_API_KEY=<a long random string>
 ## Download weights
 
 ```bash
-RECIPE=ripple-65b-preview modal run serve.py::download
+RECIPE=ripple-65b-preview python -m modal run serve.py::download
 ```
 
 This runs on CPU and stores the weights in the `huggingface-cache` Volume. The
@@ -68,19 +123,19 @@ after changing `model`, `revision`, or turning `spec_decoding` on.
 ## Deploy
 
 ```bash
-RECIPE=ripple-65b-preview modal deploy serve.py
+RECIPE=ripple-65b-preview python -m modal deploy serve.py
 ```
 
 The app is named `vllm-<recipe>`, so several recipes can be deployed side by
 side. The URL printed at the end has the form
-`https://<workspace>--vllm-<recipe>-serve.modal.run` and exposes vLLM's
+`https://<workspace>--vllm-<recipe>-serve.<region>.modal.run` and exposes vLLM's
 OpenAI-compatible API unchanged (`/v1/chat/completions`, `/v1/models`,
 `/health`, ...).
 
 On PowerShell, set the variable first:
 
 ```powershell
-$env:RECIPE = "ripple-65b-preview"; modal deploy serve.py
+$env:RECIPE = "ripple-65b-preview"; python -m modal deploy serve.py
 ```
 
 Deploying does not start a GPU. The first request does, and the container stops
@@ -89,12 +144,12 @@ after `scaledown_window` seconds without traffic.
 Each start logs the exact command, the time to healthy, and GPU memory:
 
 ```bash
-modal app logs vllm-ripple-65b-preview
+python -m modal app logs vllm-ripple-65b-preview
 ```
 
 ```
 [serve] command: vllm serve ricursiveAI/Ripple-65B-Preview-NVFP4 --tensor-parallel-size 1 ...
-[serve] READY: vLLM healthy 312s after container start
+[serve] READY: vLLM healthy 167s after container start
 [serve] GPU memory after load: ...
 ```
 
@@ -105,7 +160,7 @@ To see the command without deploying: `RECIPE=ripple-65b-preview python serve.py
 ```bash
 export VLLM_API_KEY=<the key from the secret>   # only if vllm-api-key exists
 python scripts/smoke_test.py \
-  --url https://<workspace>--vllm-ripple-65b-preview-serve.modal.run \
+  --url https://<workspace>--vllm-ripple-65b-preview-serve.us-east.modal.run \
   --model ripple-65b-preview
 ```
 
@@ -117,10 +172,11 @@ waits for a cold start (up to `--startup-wait` seconds, default 1800).
 ## Chat from the terminal
 
 ```bash
-python scripts/chat.py \
-  --url https://<workspace>--vllm-ripple-65b-preview-serve.modal.run \
-  --model ripple-65b-preview
+python scripts/chat.py --url https://<workspace>--vllm-ripple-65b-preview-serve.us-east.modal.run --model ripple-65b-preview
 ```
+
+Replace `<workspace>` with your Modal workspace name, or copy the exact URL that
+the deploy prints.
 
 Type a message and press Enter; replies stream back and the conversation is
 kept for follow-ups. Reasoning is shown dimmed (`--hide-reasoning` turns it
@@ -130,7 +186,7 @@ off). `/reset` clears the conversation, `/system <text>` sets a system prompt,
 ## Stop
 
 ```bash
-modal app stop vllm-ripple-65b-preview
+python -m modal app stop vllm-ripple-65b-preview
 ```
 
 This removes the deployment and stops any running container. Weights stay in the
@@ -142,7 +198,7 @@ Volume.
    `name` to the same `<name>`.
 2. Fill in the fields. `recipes/_schema.md` documents each one.
 3. `RECIPE=<name> python serve.py` to check the file and read the resolved command.
-4. `RECIPE=<name> modal run serve.py::download`, then `RECIPE=<name> modal deploy serve.py`.
+4. `RECIPE=<name> python -m modal run serve.py::download`, then `RECIPE=<name> python -m modal deploy serve.py`.
 5. Add a row to the table above.
 
 ## Base image vs pip
