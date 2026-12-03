@@ -2,11 +2,21 @@
 
 Inkling 2 Small is the next generation of Thinking Machines' Inkling and Inkling-Small: a multimodal Mixture-of-Experts model (text and image in, text out) with 594B total and 17B active parameters and up to 1M tokens of context. It ships with a DSpark speculator in the same checkpoint.
 
-**Highlights:** up to 1M context, attention residuals, relative-bias attention, short convolutions, and a bundled DSpark speculator.
+**Highlights:** 594B total and 17B active parameters, up to 1M context, attention residuals, relative-bias attention, short convolutions, and a bundled DSpark speculator.
 
 **Throughput:** ~1,100 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on 2× 4 GB200 (TP8). Not measured with the recipes in this folder.
 
 Model: [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (Apache-2.0, not gated). Upstream vLLM recipe: [recipes.vllm.ai/thinkingmachines/Inkling-2-Small](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small).
+
+## Checkpoint
+
+**NVFP4 (473 GB):**
+
+- Routed experts are NVFP4 in layers 0-39 and MXFP8 in layers 40-47.
+- Attention, routers, attention-residual queries and the LM head are BF16/FP32.
+- About 393 GB on disk, including the 3.2 GB DSpark draft.
+- Blackwell quantizes expert activations to the same format as the weights.
+  Hopper keeps them in BF16 (W4A16/W8A16).
 
 ## What changed from Inkling
 
@@ -28,6 +38,43 @@ Verified on GB200 with DSpark and the reasoning parser enabled:
 
 - One tray, TP4: contexts up to 262,144 tokens.
 - Two trays, TP8: the full 1,048,576-token context.
+
+One tray (4 GPUs, TP4), with the reasoning parser:
+
+```bash
+vllm serve thinkingmachines/Inkling-2-Small \
+  --tensor-parallel-size 4 \
+  --max-model-len 262144 \
+  --max-num-seqs 256 \
+  --enable-batch-sharded-sampling \
+  --reasoning-parser inkling
+```
+
+This command does not turn on DSpark. To use it, as the throughput figure above
+does, add:
+
+```bash
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+```
+
+The `inkling-2-small-b200-tp4` recipe below runs this command with DSpark
+included. To run it without DSpark, set `features.spec_decoding: false`.
+
+### Tensor parallel and context length
+
+A 1M-token request does not fit at TP4. vLLM refuses to start with:
+
+```
+To serve at least one request with the model's max seq len (1048576), (64.47 GiB KV cache is needed, which is larger than the available KV cache memory
+```
+
+Keep `--max-model-len 262144` on a GB200 tray (131072 on 4x H200), or use the
+multi-node TP strategy with 2 GB200 nodes (TP8) for the full 1M context.
+
+On Modal, which has no GB200 nodes, the recipes follow the same rule:
+`inkling-2-small-b200-tp4` uses 262144, `inkling-2-small-h200-tp4` uses
+131072, and `inkling-2-small-b200-tp8` gets the full 1M context with TP8 on
+one 8 x B200 machine.
 
 ## Serving on Modal
 

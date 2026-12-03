@@ -1,9 +1,10 @@
 # Inkling 2 Small (NVFP4) on four H200s: TP4 attention, EP4 experts.
 #
 # Upstream's default configuration, measured with DSpark and the reasoning
-# parser: GSM8K 0.977 (0-shot, chat), DSpark acceptance length 4.5. Hopper has
-# no native FP4, so this is slower per GPU than the B200 recipes. NOT YET
-# DEPLOYED OR TESTED here.
+# parser: GSM8K 0.977 (0-shot, chat), DSpark acceptance length 4.5. Hopper keeps
+# expert activations in BF16 (W4A16 for the NVFP4 experts, W8A16 for the MXFP8
+# ones), so this is slower per GPU than the B200 recipes, which quantize
+# activations too. NOT YET DEPLOYED OR TESTED here.
 #
 # Upstream recipe: https://recipes.vllm.ai/thinkingmachines/Inkling-2-Small
 # Field reference: recipes/_schema.md
