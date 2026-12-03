@@ -195,6 +195,25 @@ print(reply.choices[0].message.content)
 For benchmarks, upstream warns that random-token prompts accept almost no DSpark
 drafts, so use realistic text (`vllm bench serve --dataset-name speed_bench`).
 
+### On your own machine (no Modal)
+
+Each recipe has a shell script next to it that runs the same `vllm serve`
+command directly. Install vLLM 0.35.0+ first (see `INSTALL-VLLM-CUDA.md`), then:
+
+```bash
+bash recipes/inkling-2-small-b200-tp4.sh                # 4 x B200, 262,144 tokens
+bash recipes/inkling-2-small-b200-tp8.sh                # 8 x B200, 1,048,576 tokens
+bash recipes/inkling-2-small-h200-tp4.sh                # 4 x H200, 131,072 tokens
+DRY_RUN=1 bash recipes/inkling-2-small-b200-tp4.sh      # print the command only
+```
+
+Each script checks that the machine has enough GPUs and warns when
+`VLLM_API_KEY` is unset; vLLM reads that variable itself. `PORT`, `HOST`,
+`MAX_MODEL_LEN`, `SPEC_DECODING=0` (DSpark off) and `TOOL_CALLING=1` override
+the defaults. The weights download into the Hugging Face cache on first start
+(about 394 GB). If you change a recipe's YAML file, update its script to match:
+`DRY_RUN=1` should print the same command as `RECIPE=<name> python serve.py`.
+
 ### Without vLLM (Transformers)
 
 ```python
@@ -229,9 +248,9 @@ print(processor.decode(outputs[0][inputs["input_ids"].shape[-1]:]))
 serve.py                              Modal app, parameterised by $RECIPE
 INSTALL-VLLM-CUDA.md                  vLLM 0.35.0+ install and CUDA versions
 recipes/_schema.md                    recipe field reference
-recipes/inkling-2-small-b200-tp4.yaml
-recipes/inkling-2-small-b200-tp8.yaml
-recipes/inkling-2-small-h200-tp4.yaml
+recipes/inkling-2-small-b200-tp4.yaml   Modal recipe (+ .sh: same command, no Modal)
+recipes/inkling-2-small-b200-tp8.yaml   Modal recipe (+ .sh)
+recipes/inkling-2-small-h200-tp4.yaml   Modal recipe (+ .sh)
 scripts/smoke_test.py                 checks against a deployed URL
 scripts/chat.py                       terminal chat client
 pyproject.toml
