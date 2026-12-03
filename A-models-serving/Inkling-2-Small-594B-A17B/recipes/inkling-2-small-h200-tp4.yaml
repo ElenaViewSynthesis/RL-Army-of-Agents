@@ -13,6 +13,13 @@ name: inkling-2-small-h200-tp4
 model: thinkingmachines/Inkling-2-Small
 revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
 
+# Optional: copy the weights from a bucket you own instead of Hugging Face.
+# One immutable path per revision, with a SHA256SUMS manifest that `mirror`
+# writes. See "Weights from your own bucket" in the README.
+# weights_uri: s3://<bucket>/thinkingmachines/Inkling-2-Small/885d78bf
+# weights_secret: weights-bucket          # Modal Secret with the bucket's keys
+# weights_endpoint_url: https://<account id>.r2.cloudflarestorage.com   # r2:// only
+
 # Model support lands in vLLM 0.35.0, not yet released: use the nightly image.
 vllm_version: nightly
 min_vllm_version: "0.35.0"

@@ -141,31 +141,197 @@ over those estimates.
 
 ### Deploy
 
-Open a bash terminal in this folder.
+Open a bash terminal in this folder and run the steps in order. Each step says
+what it costs. Steps 1-4 are free; step 5 uses CPU and storage; step 6 is free
+until the first request; step 7 starts the GPUs.
+
+**1. Install and log in** (free, once):
 
 ```bash
-pip install -e .                       # modal, pyyaml, httpx
-python -m modal setup                  # once
-RECIPE=inkling-2-small-b200-tp4 python serve.py        # check the recipe, print the command
-RECIPE=inkling-2-small-b200-tp4 python -m modal run serve.py::download   # 394 GB, CPU, once
-RECIPE=inkling-2-small-b200-tp4 python -m modal deploy serve.py
+pip install -e .            # modal, pyyaml, httpx
+python -m modal setup       # opens a browser to authenticate the Modal CLI
 ```
 
-On PowerShell: `$env:RECIPE = "inkling-2-small-b200-tp4"; python -m modal deploy serve.py`.
+Commands use `python -m modal` so Modal runs in the environment that has
+PyYAML; a separately installed `modal` command may fail to load recipes.
 
-All recipes share the same weights in the `huggingface-cache` Volume, so one
-download serves all three. `GPU_COUNT=<n>` and `REPLICAS=<n>` override
-`gpu_count` and `max_containers` for one deploy. The optional `huggingface` and
-`vllm-api-key` Modal Secrets work as in the Ripple folder. **Without
-`vllm-api-key`, anyone with the URL can start 4 or 8 GPUs you pay for.**
-
-A cold start loads 394 GB from the Volume, so `startup_timeout` is 3600 seconds
-and `scaledown_window` is 600. Every GPU is billed while the container is up.
-Stop the app when you are done:
+**2. Pick a recipe** (free). Every later command reads `RECIPE`:
 
 ```bash
-python -m modal app stop vllm-inkling-2-small-b200-tp4
+export RECIPE=inkling-2-small-b200-tp4    # 4 x B200, 262,144 tokens
+# export RECIPE=inkling-2-small-b200-tp8  # 8 x B200, 1,048,576 tokens
+# export RECIPE=inkling-2-small-h200-tp4  # 4 x H200, 131,072 tokens
 ```
+
+**3. Check the recipe** (free, local, no Modal calls):
+
+```bash
+python serve.py
+```
+
+This validates the YAML file and prints the `vllm serve` command plus the
+replica and memory plan. Fix any error it reports before going on.
+
+**4. Create the API key secret** (free, once per workspace). Without it the URL
+is open to anyone who has it, and every request can start 4 or 8 GPUs you pay
+for:
+
+```bash
+export VLLM_API_KEY=$(openssl rand -hex 32)
+echo "$VLLM_API_KEY"        # keep a copy: Modal does not show secret values again
+python -m modal secret create vllm-api-key VLLM_API_KEY="$VLLM_API_KEY"
+```
+
+A `huggingface` secret (`HF_TOKEN=hf_...`) is optional: the model is public and
+not gated, so downloads work without it.
+
+**5. Download the weights** (CPU time plus Volume storage for about 394 GB, once
+for all three recipes):
+
+```bash
+python -m modal volume ls huggingface-cache hub    # free: is models--thinkingmachines--Inkling-2-Small already there?
+python -m modal run serve.py::download             # skip if it is
+```
+
+All recipes share the same pinned revision in the `huggingface-cache` Volume,
+so one download serves all three. Every file is checked against Hugging Face's
+own hashes (sha256 for the weight files, the git blob id for small files). A
+file that fails is deleted, and running the command again fetches only the
+missing or failed files. The server starts offline and refuses to start until
+the weights have passed this check. To copy them from your own bucket instead,
+see "Weights from your own bucket" below.
+
+**6. Deploy** (free until the first request; no GPU starts yet):
+
+```bash
+python -m modal deploy serve.py
+```
+
+The app is named `vllm-$RECIPE`. The deploy prints the URL, of the form
+`https://<workspace>--vllm-<recipe>-serve.<region>.modal.run`. For one deploy,
+`GPU_COUNT=<n>` overrides `gpu_count` and `REPLICAS=<n>` overrides
+`max_containers`, for example `REPLICAS=2 python -m modal deploy serve.py`.
+
+**7. Start it** (paid: 4 or 8 GPUs, billed from container start). Any request to
+the URL starts a container, including `/health`. The smoke test waits for the
+cold start, which loads 394 GB and may take a long time (`startup_timeout`
+allows up to 3600 seconds):
+
+```bash
+export URL=https://<workspace>--vllm-$RECIPE-serve.<region>.modal.run   # from step 6
+python scripts/smoke_test.py --url "$URL" --model "$RECIPE"
+```
+
+**Watch and stop** (free):
+
+```bash
+python -m modal app logs vllm-$RECIPE     # command, vLLM version, time to healthy, GPU memory
+python -m modal container list            # is anything still running and billing?
+python -m modal app stop vllm-$RECIPE     # remove the deployment and stop its containers
+```
+
+After the last request a container stays up for `scaledown_window` seconds
+(600) before Modal stops it; every GPU is billed for that time too. A deployed
+app with no running containers costs nothing, but any request to its URL starts
+the GPUs again, so stop the app when you are done. The weights stay in the
+Volume.
+
+On PowerShell, set variables with `$env:RECIPE = "inkling-2-small-b200-tp4"`
+instead of `export`.
+
+### Weights from your own bucket
+
+In production, model weights usually come from storage you control, not
+straight from Hugging Face:
+
+1. Copy the weights into your own storage. Pull the model once and copy it into
+   a bucket you control (S3, GCS, Azure Blob or Cloudflare R2), under a fixed
+   path that includes the revision, e.g.
+   `s3://models/thinkingmachines/Inkling-2-Small/885d78bf/`. Store checksums
+   with it, and never change files at that path; a new revision gets a new path.
+   - Hugging Face stops being something you depend on at runtime: an outage,
+     rate limit, deleted repo or license change can't stop a cold start.
+   - You know exactly which bytes you're serving.
+   - Large companies often go through a caching proxy instead of a raw bucket,
+     such as an Artifactory Hugging Face repository or a private Hugging Face
+     Enterprise Hub.
+2. Keep the bucket in the same region as the GPUs. Data within a region is fast
+   and usually free. Data that leaves a cloud is billed per GB.
+3. Get the weights onto the GPU machines. There are three common ways:
+   - Copy them to fast storage first. Copy to local NVMe or a shared high-speed
+     filesystem (FSx for Lustre, Filestore, Weka) before the server starts.
+     This is the most common way on Kubernetes, for example KServe's storage
+     initializer.
+   - Stream them straight from the bucket into GPU memory. vLLM supports this
+     with the Run:ai Model Streamer:
+     `vllm serve s3://... --load-format runai_streamer`. CoreWeave's Tensorizer
+     (`--load-format tensorizer`) does the same. This avoids the local copy and
+     speeds up cold starts. Neither has been checked with this model's
+     NVFP4/MXFP8 checkpoint.
+   - Share between machines. Large fleets use peer-to-peer distribution
+     (Dragonfly, Kraken) so hundreds of nodes don't all hit the bucket at once.
+
+This folder follows the first pattern and uses the first way of the third
+point: the bucket is the long-term copy, and the Modal Volume is the fast
+storage next to the GPUs. A cold start reads only the Volume, never the bucket,
+so the bucket is read once per Volume fill, not once per start.
+
+**Set it up** (steps 1 and 2 are free):
+
+1. Create a Modal Secret with the bucket's keys. `mirror` needs write access to
+   the path; `download` only needs read access.
+
+   ```bash
+   # S3 or R2:
+   python -m modal secret create weights-bucket AWS_ACCESS_KEY_ID=<key id> AWS_SECRET_ACCESS_KEY=<secret>
+   # GCS (an HMAC key):
+   python -m modal secret create weights-bucket GOOGLE_ACCESS_KEY_ID=<key id> GOOGLE_ACCESS_KEY_SECRET=<secret>
+   ```
+
+2. Uncomment `weights_uri` in the recipe and point it at your bucket. The path
+   must contain the revision (`885d78bf`). For R2, also set
+   `weights_endpoint_url`. Then check it locally:
+
+   ```bash
+   python serve.py     # prints "weights: s3://... -> ... in the Volume"
+   ```
+
+**Copy the weights to the bucket once** (CPU time, a 394 GB download from
+Hugging Face, and monthly bucket storage for 394 GB):
+
+```bash
+python -m modal run serve.py::mirror
+```
+
+`mirror` downloads the pinned revision into the Volume and checks every file
+against Hugging Face's hashes. It uploads the files to the bucket path and
+writes `SHA256SUMS` there last, so the manifest only exists for a complete copy.
+It refuses to write to a path that already holds files: a finished copy is
+never changed, and a half-finished one must be deleted from the bucket first.
+`mirror` also leaves the Volume verified, so the server can start right away.
+
+**Fill a Volume from the bucket** (CPU time, plus the provider's fee for data
+leaving the bucket: at typical S3 rates of about $0.09/GB that is roughly $35
+per fill; R2 charges nothing for it):
+
+```bash
+python -m modal run serve.py::download
+```
+
+With `weights_uri` set, `download` copies from the bucket instead of Hugging
+Face and checks every file against `SHA256SUMS`. A file that doesn't match is
+not kept, and rerunning copies only missing or damaged files. Use it to rebuild
+the Volume, or to fill one in another Modal workspace, without Hugging Face.
+
+Then deploy as usual (step 6). With `weights_uri` set, the deploy needs the
+bucket secret to exist, because `download` and `mirror` are part of the app.
+vLLM loads from the Volume copy, so the resolved command starts with
+`vllm serve /root/.cache/huggingface/weights/thinkingmachines/Inkling-2-Small/<revision>`
+instead of the Hugging Face repo id. Clients still use the recipe name as the
+model, and the repo id keeps working as an alias.
+
+`SHA256SUMS` uses the `sha256sum` format, so `sha256sum -c SHA256SUMS` also
+checks a copy downloaded to your own machine.
 
 ### Test
 

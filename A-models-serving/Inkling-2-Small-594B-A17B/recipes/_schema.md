@@ -10,7 +10,20 @@ the wrong type. Files whose name starts with `_` are not recipes.
 |---|---|---|---|
 | `name` | string | yes | Lowercase letters, digits and hyphens. Must equal the file name. The Modal app is `vllm-<name>` and the model is served under this alias (the HF repo id also works). |
 | `model` | string | yes | Hugging Face repo id passed to `vllm serve`. |
-| `revision` | string | no | Commit SHA to pin. Used for the download and passed as `--revision`. Without it, `main` is used. |
+| `revision` | string | no | Commit SHA to pin. Used for the download and passed as `--revision`. Without it, `main` is used. Required with `weights_uri`. |
+
+## Weights from your own bucket
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `weights_uri` | string | unset | `s3://`, `gs://` or `r2://<bucket>/<path>` holding an immutable copy of the pinned revision plus a `SHA256SUMS` manifest. The path must contain the first 8 characters of `revision`, so a new revision gets a new path. When set, `download` fills the Volume from the bucket instead of Hugging Face, `mirror` creates the bucket copy, and vLLM loads the Volume copy (no `--revision`). Unset: weights come from Hugging Face. |
+| `weights_secret` | string | `weights-bucket` | Modal Secret holding the bucket's keys: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for S3 and R2, `GOOGLE_ACCESS_KEY_ID` and `GOOGLE_ACCESS_KEY_SECRET` (an HMAC key) for GCS. |
+| `weights_endpoint_url` | string | unset | S3-compatible endpoint. Required for `r2://` (`https://<account id>.r2.cloudflarestorage.com`); `gs://` defaults to `https://storage.googleapis.com`. |
+
+Either way, every file is hash-checked before the server may use it: against
+Hugging Face's own hashes (sha256 for weight files, git blob id for small
+files), or against the bucket's `SHA256SUMS`. The server refuses to start
+until `download` (or `mirror`) has recorded a passing check.
 
 ## Image
 

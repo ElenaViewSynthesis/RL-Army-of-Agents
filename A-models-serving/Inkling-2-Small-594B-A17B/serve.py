@@ -1,11 +1,17 @@
 """Inkling 2 Small on Modal with vLLM, one recipe file per hardware case.
 
-    RECIPE=<name> modal run serve.py::download   # pre-fetch weights into the Volume
+    RECIPE=<name> modal run serve.py::download   # fetch and hash-check weights into the Volume
+    RECIPE=<name> modal run serve.py::mirror     # copy weights to your bucket (needs weights_uri)
     RECIPE=<name> modal deploy serve.py          # deploy the OpenAI-compatible server
     RECIPE=<name> python serve.py                # print the resolved command, no Modal
 
 <name> is the stem of a file in recipes/, one per case (GPU type, TP size,
 context length). Field reference: recipes/_schema.md.
+
+Weights come from Hugging Face, or, when the recipe sets weights_uri, from a
+bucket you own (S3, GCS or R2) holding an immutable copy of one revision plus a
+SHA256SUMS manifest. Either way every file is hash-checked before the server
+may use it: against Hugging Face's own hashes, or against the manifest.
 
 The model is split across every GPU in the container with tensor parallelism:
 --tensor-parallel-size is always the GPU count. Inkling 2 Small runs its MoE
@@ -25,6 +31,7 @@ inkling-2-small-b200-tp8 recipe runs the same TP8 shape on one 8 x B200 machine.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -33,6 +40,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import modal
@@ -40,6 +48,14 @@ import modal
 RECIPES_DIR = Path(__file__).parent / "recipes"
 HF_CACHE_DIR = "/root/.cache/huggingface"
 VLLM_CACHE_DIR = "/root/.cache/vllm"
+# Weights copied from a bucket live in the same Volume, one directory per revision.
+BUCKET_WEIGHTS_DIR = f"{HF_CACHE_DIR}/weights"
+# A marker per (repo, revision, source) records that every file passed its hash check.
+VERIFIED_DIR = f"{HF_CACHE_DIR}/verified"
+BUCKET_MOUNT = "/bucket"
+MANIFEST = "SHA256SUMS"
+HASH_WORKERS = 8
+CHUNK = 64 * 1024 * 1024
 PORT = 8000
 BAKED_RECIPE_ENV = "VLLM_RECIPE_JSON"
 IMPORTED_AT = time.monotonic()
@@ -72,6 +88,9 @@ FIELDS: dict[str, tuple[tuple[type, ...], object]] = {
     "name": ((str,), _REQUIRED),
     "model": ((str,), _REQUIRED),
     "revision": ((str,), None),
+    "weights_uri": ((str,), None),
+    "weights_endpoint_url": ((str,), None),
+    "weights_secret": ((str,), "weights-bucket"),
     "vllm_version": ((str,), _REQUIRED),
     "min_vllm_version": ((str,), None),
     "base_image": ((str,), None),
@@ -120,6 +139,12 @@ class RecipeError(ValueError):
     pass
 
 
+def parse_weights_uri(uri: str) -> tuple[str, str, str] | None:
+    """(scheme, bucket, key prefix without slashes) of s3://, gs:// or r2:// URIs."""
+    match = re.fullmatch(r"(s3|gs|r2)://([^/]+)/(.*[^/])/*", uri)
+    return match.groups() if match else None
+
+
 def _release(version: str) -> tuple[int, int, int] | None:
     """(major, minor, patch) of a version string such as 0.35.0 or 0.35.1.dev7+gabc."""
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
@@ -158,6 +183,27 @@ def validate_recipe(raw: object, source: str) -> dict:
 
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", recipe["name"]):
         errors.append("name: use lowercase letters, digits and hyphens only")
+
+    uri, revision = recipe["weights_uri"], recipe["revision"]
+    if uri:
+        parsed = parse_weights_uri(uri)
+        if not parsed:
+            errors.append("weights_uri: use s3://, gs:// or r2://<bucket>/<path>")
+        elif parsed[0] == "r2" and not recipe["weights_endpoint_url"]:
+            errors.append(
+                "weights_endpoint_url: required for r2://, "
+                "e.g. https://<account id>.r2.cloudflarestorage.com"
+            )
+        # The bucket copy is immutable, one path per revision, so pin both.
+        if not revision:
+            errors.append("weights_uri: pin revision too; a bucket copy holds exactly one revision")
+        elif revision[:8] not in uri:
+            errors.append(
+                f"weights_uri: include the revision ({revision[:8]}) in the path, "
+                "so a new revision gets a new path"
+            )
+    elif recipe["weights_endpoint_url"]:
+        errors.append("weights_endpoint_url: only used together with weights_uri")
 
     version = recipe["vllm_version"]
     minimum = recipe["min_vllm_version"]
@@ -300,10 +346,19 @@ def load_recipe() -> dict:
 # ---------------------------------------------------------------------------
 
 
+def bucket_weights_dir(recipe: dict) -> str:
+    """Where download puts the bucket copy of the pinned revision in the Volume."""
+    return f"{BUCKET_WEIGHTS_DIR}/{recipe['model']}/{recipe['revision']}"
+
+
 def build_command(recipe: dict, api_key: str | None) -> list[str]:
+    # With weights_uri, vLLM loads the bucket copy from its directory in the
+    # Volume; the revision is fixed by that path. Otherwise it resolves the
+    # Hugging Face repo id from the cache at the pinned revision.
+    source = bucket_weights_dir(recipe) if recipe["weights_uri"] else recipe["model"]
     # Single-node tensor parallelism (and, for this model, expert parallelism
     # over the same GPUs): one shard per local GPU.
-    cmd = ["vllm", "serve", recipe["model"], "--tensor-parallel-size", str(recipe["gpu_count"])]
+    cmd = ["vllm", "serve", source, "--tensor-parallel-size", str(recipe["gpu_count"])]
     cmd += recipe["vllm_args"]
     if recipe["features"]["reasoning"]:
         cmd += ["--reasoning-parser", recipe["reasoning_parser"]]
@@ -316,7 +371,7 @@ def build_command(recipe: dict, api_key: str | None) -> list[str]:
         ]
     if recipe["max_model_len"] is not None:
         cmd += ["--max-model-len", str(recipe["max_model_len"])]
-    if recipe["revision"]:
+    if recipe["revision"] and not recipe["weights_uri"]:
         cmd += ["--revision", recipe["revision"]]
     # The recipe name is the primary alias; the HF repo id keeps working too.
     cmd += ["--served-model-name", recipe["name"], recipe["model"]]
@@ -353,16 +408,178 @@ def describe_plan(recipe: dict) -> str:
             f"(about {WEIGHTS_GB / tp:.0f} GB per GPU); the rest is activations and KV cache"
         )
     lines.append(f"vllm: {recipe['base_image'] or 'pip ' + recipe['vllm_version']}")
+    if recipe["weights_uri"]:
+        lines.append(
+            f"weights: {recipe['weights_uri']} -> {bucket_weights_dir(recipe)} in the "
+            f"Volume, checked against its {MANIFEST} (bucket secret: {recipe['weights_secret']})"
+        )
+    else:
+        lines.append(
+            f"weights: Hugging Face {recipe['model']} @ {recipe['revision'] or 'main'}, "
+            "checked against Hugging Face's file hashes"
+        )
     return "\n".join(lines)
 
 
-def repos_to_download(recipe: dict) -> list[tuple[str, str | None]]:
-    repos = [(recipe["model"], recipe["revision"])]
+def weight_sources(recipe: dict) -> list[tuple[str, str | None, str]]:
+    """(repo, revision, source) for every set of weights; source is hf or bucket."""
+    sources = [(recipe["model"], recipe["revision"], "bucket" if recipe["weights_uri"] else "hf")]
     # DSpark ships in the main checkpoint (mtp.safetensors), so its config has
-    # no separate model; other methods may name one.
+    # no separate model; other methods may name one, always from Hugging Face.
     if recipe["features"]["spec_decoding"] and recipe["spec_decoding_config"].get("model"):
-        repos.append((recipe["spec_decoding_config"]["model"], None))
-    return repos
+        sources.append((recipe["spec_decoding_config"]["model"], None, "hf"))
+    return sources
+
+
+# ---------------------------------------------------------------------------
+# Hash checks. Plain functions on paths, so they can be tested without Modal.
+# ---------------------------------------------------------------------------
+
+# expected file hashes: relative path -> (algorithm, hex digest, size or None)
+Expected = dict[str, tuple[str, str, "int | None"]]
+
+
+def hash_file(path: Path, algorithm: str) -> str:
+    """sha256 of the content, or git-sha1: the git blob id Hugging Face reports
+    for small files stored without LFS."""
+    if algorithm == "sha256":
+        digest = hashlib.sha256()
+    elif algorithm == "git-sha1":
+        digest = hashlib.sha1()
+        digest.update(b"blob %d\0" % path.stat().st_size)
+    else:
+        raise ValueError(f"unknown hash algorithm {algorithm!r}")
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def copy_with_sha256(src: Path, dst: Path) -> str:
+    """Copy src to dst in one sequential pass and return the sha256 of what was read."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        while chunk := fin.read(CHUNK):
+            digest.update(chunk)
+            fout.write(chunk)
+    return digest.hexdigest()
+
+
+def _parallel(fn, items) -> list:
+    with ThreadPoolExecutor(HASH_WORKERS) as pool:  # hashlib releases the GIL
+        return list(pool.map(fn, items))
+
+
+def verify_files(root: Path, expected: Expected) -> list[tuple[str, str]]:
+    """Check every expected file under root; return (relative path, problem) pairs."""
+
+    def check(item: tuple[str, tuple[str, str, int | None]]) -> tuple[str, str] | None:
+        rel, (algorithm, want, size) = item
+        path = root / rel
+        if not path.is_file():
+            return rel, f"missing: {rel}"
+        if size is not None and path.stat().st_size != size:
+            return rel, f"size mismatch: {rel} ({path.stat().st_size} bytes, expected {size})"
+        got = hash_file(path, algorithm)
+        if got != want:
+            return rel, f"{algorithm} mismatch: {rel} (expected {want[:12]}..., got {got[:12]}...)"
+        print(f"  ok  {rel}", flush=True)
+        return None
+
+    return [p for p in _parallel(check, sorted(expected.items())) if p]
+
+
+def format_manifest(hashes: dict[str, str]) -> str:
+    """sha256sum format, so `sha256sum -c SHA256SUMS` also works on a local copy."""
+    return "".join(f"{digest}  {rel}\n" for rel, digest in sorted(hashes.items()))
+
+
+def parse_manifest(text: str) -> dict[str, str]:
+    hashes = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+        if not match or match[2].startswith("/") or ".." in Path(match[2]).parts:
+            raise ValueError(f"{MANIFEST} line {number} is malformed: {line!r}")
+        hashes[match[2]] = match[1]
+    if not hashes:
+        raise ValueError(f"{MANIFEST} lists no files")
+    return hashes
+
+
+def upload_with_manifest(src: Path, dst: Path, expected: Expected) -> dict[str, str]:
+    """Copy the verified files to an empty bucket prefix and write MANIFEST last.
+
+    The bucket copy is immutable: refuse if the prefix already holds anything.
+    MANIFEST is written only after every file is in place, so its presence
+    marks a complete copy.
+    """
+    if (dst / MANIFEST).exists():
+        raise RuntimeError(
+            f"{MANIFEST} already exists at the bucket path: this revision is already mirrored "
+            "and its files are never changed. Run download to fill the Volume from it."
+        )
+    leftovers = [p for p in dst.rglob("*") if p.is_file()]
+    if leftovers:
+        raise RuntimeError(
+            f"the bucket path already holds {len(leftovers)} file(s) but no {MANIFEST}, so an "
+            "earlier mirror stopped partway. Files there are never overwritten: delete the "
+            "path in the bucket and run mirror again."
+        )
+
+    def upload(rel: str) -> tuple[str, str, str | None]:
+        got = copy_with_sha256(src / rel, dst / rel)
+        algorithm, want, _ = expected[rel]
+        if algorithm == "sha256" and got != want:
+            return rel, got, f"changed while uploading: {rel}"
+        print(f"  uploaded  {rel}", flush=True)
+        return rel, got, None
+
+    results = _parallel(upload, sorted(expected))
+    problems = [problem for _, _, problem in results if problem]
+    if problems:
+        raise RuntimeError("upload failed, no manifest written:\n  " + "\n  ".join(problems))
+    hashes = {rel: got for rel, got, _ in results}
+    (dst / MANIFEST).write_text(format_manifest(hashes), encoding="utf-8")
+    return hashes
+
+
+def sync_from_manifest(src: Path, dst: Path) -> tuple[int, list[str]]:
+    """Copy every file the bucket's MANIFEST lists into dst, checking each hash.
+
+    Files already in dst with the right hash are kept, so a rerun only copies
+    what is missing or damaged. A copy is written under a .partial name and
+    renamed only once its hash matches. Returns (bytes in the copy, problems).
+    """
+    manifest = src / MANIFEST
+    if not manifest.is_file():
+        raise RuntimeError(
+            f"no {MANIFEST} at the bucket path, so it holds no complete copy. "
+            "Run mirror first, or upload the files and their manifest yourself."
+        )
+    hashes = parse_manifest(manifest.read_text(encoding="utf-8"))
+
+    def fetch(item: tuple[str, str]) -> tuple[int, str | None]:
+        rel, want = item
+        target = dst / rel
+        if target.is_file() and hash_file(target, "sha256") == want:
+            print(f"  kept  {rel}", flush=True)
+            return target.stat().st_size, None
+        if not (src / rel).is_file():
+            return 0, f"listed in {MANIFEST} but missing from the bucket: {rel}"
+        partial = target.with_name(target.name + ".partial")
+        got = copy_with_sha256(src / rel, partial)
+        if got != want:
+            partial.unlink()
+            return 0, f"sha256 mismatch: {rel} (expected {want[:12]}..., got {got[:12]}...)"
+        os.replace(partial, target)
+        print(f"  copied  {rel}", flush=True)
+        return target.stat().st_size, None
+
+    results = _parallel(fetch, sorted(hashes.items()))
+    return sum(size for size, _ in results), [p for _, p in results if p]
 
 
 # ---------------------------------------------------------------------------
@@ -443,36 +660,174 @@ api_key_secrets = optional_secret(
 )
 
 
+def bucket_volume(recipe: dict, read_only: bool) -> dict[str, modal.CloudBucketMount]:
+    """Mount the weights_uri prefix at BUCKET_MOUNT, or nothing without weights_uri.
+
+    Only download and mirror mount the bucket; the server reads the Volume, so
+    a cold start never touches the bucket.
+    """
+    if not recipe["weights_uri"]:
+        return {}
+    scheme, bucket, prefix = parse_weights_uri(recipe["weights_uri"])
+    if scheme == "gs":
+        keys = ["GOOGLE_ACCESS_KEY_ID", "GOOGLE_ACCESS_KEY_SECRET"]  # GCS HMAC key
+        endpoint = recipe["weights_endpoint_url"] or "https://storage.googleapis.com"
+    else:
+        keys = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+        endpoint = recipe["weights_endpoint_url"]
+    return {
+        BUCKET_MOUNT: modal.CloudBucketMount(
+            bucket,
+            bucket_endpoint_url=endpoint,
+            key_prefix=prefix + "/",
+            secret=modal.Secret.from_name(recipe["weights_secret"], required_keys=keys),
+            read_only=read_only,
+        )
+    }
+
+
+def marker_path(repo: str, revision: str | None, source: str) -> Path:
+    return Path(VERIFIED_DIR) / repo / f"{revision or 'main'}.{source}.json"
+
+
+def write_marker(repo: str, revision: str | None, source: str, path: Path, files: int, size: int):
+    marker = marker_path(repo, revision, source)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(
+        json.dumps(
+            {
+                "repo": repo,
+                "revision": revision,
+                "source": RECIPE["weights_uri"] if source == "bucket" else "huggingface",
+                "path": str(path),
+                "files": files,
+                "bytes": size,
+                "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            indent=2,
+        )
+    )
+
+
+def hf_expected_hashes(repo: str, revision: str | None) -> Expected:
+    """Hugging Face's own hash for every file of a revision: sha256 for LFS
+    files (the weights), the git blob id for small files."""
+    from huggingface_hub import HfApi
+
+    info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+    expected: Expected = {}
+    for sibling in info.siblings:
+        if sibling.lfs:
+            expected[sibling.rfilename] = ("sha256", sibling.lfs.sha256, sibling.lfs.size)
+        elif sibling.blob_id:
+            expected[sibling.rfilename] = ("git-sha1", sibling.blob_id, sibling.size)
+    return expected
+
+
+def fetch_from_hf(repo: str, revision: str | None, local_dir: str | None = None) -> tuple[Path, Expected]:
+    """Download a revision (into the HF cache, or local_dir) and hash-check every file.
+
+    A file that fails its check is deleted, so the next run downloads it again.
+    """
+    from huggingface_hub import snapshot_download
+
+    print(f"Downloading {repo} @ {revision or 'main'} ...", flush=True)
+    path = Path(snapshot_download(repo, revision=revision, local_dir=local_dir))
+    expected = hf_expected_hashes(repo, revision)
+    print(f"Checking {len(expected)} files against Hugging Face's hashes ...", flush=True)
+    problems = verify_files(path, expected)
+    if problems:
+        for rel, _ in problems:
+            bad = path / rel
+            if bad.exists():
+                # In the HF cache the file is a link to a blob; delete both.
+                target = bad.resolve()
+                bad.unlink()
+                target.unlink(missing_ok=True)
+        hf_cache.commit()
+        raise RuntimeError(
+            f"{len(problems)} file(s) failed the hash check and were deleted; run the same "
+            "command again to download them again:\n  " + "\n  ".join(p for _, p in problems)
+        )
+    size = sum(expected[rel][2] or (path / rel).stat().st_size for rel in expected)
+    print(f"  {path}: {len(expected)} files, {size / 1e9:.1f} GB, all hashes match", flush=True)
+    return path, expected
+
+
 @app.function(
     image=image,
-    volumes={HF_CACHE_DIR: hf_cache},
+    volumes={HF_CACHE_DIR: hf_cache, **bucket_volume(RECIPE, read_only=True)},
     secrets=hf_secrets,
+    cpu=8.0,
     timeout=12 * 60 * 60,
 )
 def download():
-    """Fetch the recipe's weights (about 394 GB) into the Volume. Runs on CPU."""
-    from huggingface_hub import snapshot_download
+    """Fill the Volume with the recipe's weights (about 394 GB) and hash-check them.
 
-    for repo, revision in repos_to_download(RECIPE):
-        print(f"Downloading {repo} @ {revision or 'main'} ...", flush=True)
-        path = snapshot_download(repo, revision=revision)
-        size = sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
-        print(f"  {path} ({size / 1e9:.1f} GB)", flush=True)
+    With weights_uri: copy from the bucket, checking every file against the
+    bucket's SHA256SUMS. Without: download from Hugging Face, checking every
+    file against Hugging Face's hashes. Runs on CPU; safe to rerun, since only
+    missing or damaged files are fetched again.
+    """
+    for repo, revision, source in weight_sources(RECIPE):
+        if source == "bucket":
+            dst = Path(bucket_weights_dir(RECIPE))
+            print(f"Copying {RECIPE['weights_uri']} -> {dst}, checking {MANIFEST} ...", flush=True)
+            size, problems = sync_from_manifest(Path(BUCKET_MOUNT), dst)
+            if problems:
+                hf_cache.commit()  # keep the files that did pass
+                raise RuntimeError(
+                    f"{len(problems)} file(s) failed; the rest are kept:\n  " + "\n  ".join(problems)
+                )
+            files = len(parse_manifest((Path(BUCKET_MOUNT) / MANIFEST).read_text(encoding="utf-8")))
+            print(f"  {dst}: {files} files, {size / 1e9:.1f} GB, all hashes match", flush=True)
+            write_marker(repo, revision, source, dst, files, size)
+        else:
+            path, expected = fetch_from_hf(repo, revision)
+            size = sum(e[2] or 0 for e in expected.values())
+            write_marker(repo, revision, source, path, len(expected), size)
     hf_cache.commit()
-    print("Weights committed to the huggingface-cache Volume.")
+    print("Weights verified and committed to the huggingface-cache Volume.")
+
+
+@app.function(
+    image=image,
+    volumes={HF_CACHE_DIR: hf_cache, **bucket_volume(RECIPE, read_only=False)},
+    secrets=hf_secrets,
+    cpu=8.0,
+    timeout=24 * 60 * 60,
+)
+def mirror():
+    """Copy the pinned revision from Hugging Face to weights_uri, with SHA256SUMS.
+
+    Downloads into the Volume directory the server uses, checks every file
+    against Hugging Face's hashes, uploads them to the empty bucket path and
+    writes SHA256SUMS last. The Volume is left verified too, so download is
+    only needed later, to rebuild the Volume from the bucket.
+    """
+    if not RECIPE["weights_uri"]:
+        raise SystemExit("mirror needs weights_uri in the recipe; see recipes/_schema.md")
+    repo, revision = RECIPE["model"], RECIPE["revision"]
+    local = Path(bucket_weights_dir(RECIPE))
+    _, expected = fetch_from_hf(repo, revision, local_dir=str(local))
+    print(f"Uploading {len(expected)} files to {RECIPE['weights_uri']} ...", flush=True)
+    hashes = upload_with_manifest(local, Path(BUCKET_MOUNT), expected)
+    size = sum((local / rel).stat().st_size for rel in hashes)
+    write_marker(repo, revision, "bucket", local, len(hashes), size)
+    hf_cache.commit()
+    print(f"Mirrored {len(hashes)} files ({size / 1e9:.1f} GB) and {MANIFEST} to {RECIPE['weights_uri']}.")
 
 
 def _require_cached_weights() -> None:
-    from huggingface_hub import snapshot_download
-
-    for repo, revision in repos_to_download(RECIPE):
-        try:
-            snapshot_download(repo, revision=revision, local_files_only=True)
-        except Exception as exc:
+    """Start only from weights that passed their hash check in download or mirror."""
+    for repo, revision, source in weight_sources(RECIPE):
+        if not marker_path(repo, revision, source).is_file():
+            where = RECIPE["weights_uri"] if source == "bucket" else "Hugging Face"
             raise RuntimeError(
-                f"{repo} @ {revision or 'main'} is not in the huggingface-cache Volume. "
+                f"{repo} @ {revision or 'main'} from {where} is not in the huggingface-cache "
+                "Volume, or has not passed its hash check. "
                 f"Run: RECIPE={RECIPE['name']} modal run serve.py::download"
-            ) from exc
+            )
 
 
 def _check_vllm_version() -> None:
