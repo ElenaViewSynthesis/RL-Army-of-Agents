@@ -369,8 +369,78 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-For benchmarks, upstream warns that random-token prompts accept almost no DSpark
-drafts, so use realistic text (`vllm bench serve --dataset-name speed_bench`).
+For benchmarks, see "Benchmark" below.
+
+### Benchmark
+
+Benchmark through the chat endpoint so the server applies the chat template and
+the reasoning parser. DSpark acceptance depends on the prompts and the sampling
+temperature: random-token prompts accept almost nothing, so benchmark on
+realistic text such as SPEED-Bench. The DSpark arguments above sample drafts
+probabilistically; with vLLM's default greedy drafting, acceptance at
+temperature 1.0 is about 15-25% lower.
+
+```bash
+vllm bench serve \
+  --backend openai-chat --endpoint /v1/chat/completions \
+  --model thinkingmachines/Inkling-2-Small \
+  --dataset-name speed_bench --speed-bench-dataset-subset throughput_1k \
+  --speed-bench-output-len 1024 --max-concurrency 16 --num-prompts 64
+```
+
+That command is the default benchmark, `speed-1k`. Both ways below run it,
+adding `--base-url` for the server, and both can run the other benchmarks in
+this table by name:
+
+| Benchmark | What it sends | What it shows | Requests |
+|---|---|---|---|
+| `speed-1k` (default) | SPEED-Bench throughput split, ~1K-token inputs, 1K out | Upstream's benchmark: DSpark throughput on realistic text | 64 |
+| `speed-2k`, `speed-8k`, `speed-16k`, `speed-32k` | The same split at ~2K to ~32K input tokens | How speed changes as the context grows | 64 (32 for 16k and 32k) |
+| `speed-qualitative` | SPEED-Bench qualitative split: 880 prompts over 11 domains | DSpark acceptance by kind of text | 128 |
+| `spec-bench` | Spec-Bench: 480 questions (translation, summarization, QA, math, RAG, MT-Bench) | The classic speculative-decoding benchmark, for comparing with published numbers | 128 |
+| `sharegpt` | ShareGPT: real user conversations with their own output lengths | Typical chat traffic | 256 |
+| `random` | Random tokens, 1K in / 1K out | Raw decode speed. DSpark accepts almost nothing here: its worst case, not its typical speed | 64 |
+| `prefix-cache` | 8 shared 4K-token prefixes with different 512-token endings | Prefix caching, as with a shared system prompt or document | 64 |
+| `images` | One synthetic image (256x256 or 720x1280) plus 512 random tokens | Image-encoder throughput | 64 |
+| `vision-arena` | VisionArena-Chat: real user questions about real images | Realistic image chat | 128 |
+
+`spec-bench` and `sharegpt` download their dataset file first (0.7 MB and
+673 MB); the others load from Hugging Face or generate their prompts.
+`BENCH=<name> RECIPE=<recipe> python serve.py` prints the resolved command for
+one benchmark, and `BENCH=list` describes them all.
+
+**Against a Modal deployment** (the benchmark runs in a cheap CPU container,
+but its requests start the server's GPUs, which are billed):
+
+```bash
+python -m modal run serve.py::benchmark --url "$URL"                       # speed-1k
+python -m modal run serve.py::benchmark --url "$URL" --bench spec-bench
+python -m modal run serve.py::benchmark --url "$URL" --bench speed-32k --max-concurrency 4
+python -m modal run serve.py::benchmark --url "$URL" --bench speed-qualitative --num-prompts 880 --temperature 1.0
+```
+
+`--bench` picks the benchmark, `--num-prompts` overrides its request count,
+`--max-concurrency` defaults to 16, and `--temperature` sets the sampling
+temperature for every request (DSpark acceptance changes with it; left out,
+the server's default applies). The function waits for a cold start, sends the
+`vllm-api-key` secret's key if the workspace has one, and saves the result JSON
+to the `vllm-cache` Volume under `bench/`
+(`python -m modal volume ls vllm-cache bench`). Use this on Windows, where vLLM
+cannot be installed locally.
+
+**Against any server**, such as one started with a recipe's `.sh` script (needs
+vLLM installed on the machine running the benchmark):
+
+```bash
+bash scripts/benchmark.sh                                  # speed-1k on http://localhost:8000
+BENCH=spec-bench bash scripts/benchmark.sh
+URL="$URL" VLLM_API_KEY="$VLLM_API_KEY" BENCH=sharegpt bash scripts/benchmark.sh
+BENCH=speed-qualitative NUM_PROMPTS=880 TEMPERATURE=1.0 RESULT_DIR=results bash scripts/benchmark.sh
+```
+
+The recipes' context limits apply: a `speed-32k` request needs about 33K
+tokens of context, which every recipe has. The larger requests use more KV
+cache each, so lower `--max-concurrency` if the server queues them.
 
 ### On your own machine (no Modal)
 
@@ -430,5 +500,6 @@ recipes/inkling-2-small-b200-tp8.yaml   Modal recipe (+ .sh)
 recipes/inkling-2-small-h200-tp4.yaml   Modal recipe (+ .sh)
 scripts/smoke_test.py                 checks against a deployed URL
 scripts/chat.py                       terminal chat client
+scripts/benchmark.sh                  named benchmarks (SPEED-Bench, Spec-Bench, ...) against any server
 pyproject.toml
 ```

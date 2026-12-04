@@ -381,6 +381,147 @@ def build_command(recipe: dict, api_key: str | None) -> list[str]:
     return cmd
 
 
+# Benchmarks for `vllm bench serve`, selected by name. All go through the chat
+# endpoint, so the server applies the chat template and the reasoning parser.
+# DSpark acceptance depends on the prompts and the sampling temperature, so the
+# realistic-text ones are the ones to trust for speculative decoding.
+#   args         dataset flags; {file} is the downloaded dataset file
+#   num_prompts  default number of requests
+#   download     (url, file name) of a dataset file the benchmark needs first
+def _speed_bench(subset: str) -> list[str]:
+    return ["--dataset-name", "speed_bench", "--speed-bench-dataset-subset", subset,
+            "--speed-bench-output-len", "1024"]  # fmt: skip
+
+
+BENCHMARKS: dict[str, dict] = {
+    "speed-1k": {
+        "about": "SPEED-Bench throughput split, ~1K-token inputs, 1K out. Upstream's benchmark.",
+        "args": _speed_bench("throughput_1k"),
+        "num_prompts": 64,
+    },
+    "speed-2k": {
+        "about": "SPEED-Bench throughput split, ~2K-token inputs.",
+        "args": _speed_bench("throughput_2k"),
+        "num_prompts": 64,
+    },
+    "speed-8k": {
+        "about": "SPEED-Bench throughput split, ~8K-token inputs.",
+        "args": _speed_bench("throughput_8k"),
+        "num_prompts": 64,
+    },
+    "speed-16k": {
+        "about": "SPEED-Bench throughput split, ~16K-token inputs.",
+        "args": _speed_bench("throughput_16k"),
+        "num_prompts": 32,
+    },
+    "speed-32k": {
+        "about": "SPEED-Bench throughput split, ~32K-token inputs: long-context speed.",
+        "args": _speed_bench("throughput_32k"),
+        "num_prompts": 32,
+    },
+    "speed-qualitative": {
+        "about": "SPEED-Bench qualitative split: 880 prompts over 11 domains, for "
+        "DSpark acceptance by kind of text.",
+        "args": _speed_bench("qualitative"),
+        "num_prompts": 128,
+    },
+    "spec-bench": {
+        "about": "Spec-Bench: 480 questions (translation, summarization, QA, math, RAG, "
+        "MT-Bench), the classic speculative-decoding benchmark.",
+        "args": ["--dataset-name", "spec_bench", "--dataset-path", "{file}",
+                 "--spec-bench-output-len", "1024"],  # fmt: skip
+        "num_prompts": 128,
+        "download": (
+            "https://raw.githubusercontent.com/hemingkx/Spec-Bench/refs/heads/main/data/spec_bench/question.jsonl",
+            "spec_bench_question.jsonl",
+        ),
+    },
+    "sharegpt": {
+        "about": "ShareGPT: real user conversations with their own output lengths (673 MB file).",
+        "args": ["--dataset-name", "sharegpt", "--dataset-path", "{file}"],
+        "num_prompts": 256,
+        "download": (
+            "https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json",
+            "ShareGPT_V3_unfiltered_cleaned_split.json",
+        ),
+    },
+    "random": {
+        "about": "Random tokens, 1K in / 1K out: raw decode speed. DSpark accepts almost "
+        "nothing here, so this is its worst case, not its typical speed.",
+        "args": ["--dataset-name", "random", "--random-input-len", "1024",
+                 "--random-output-len", "1024"],  # fmt: skip
+        "num_prompts": 64,
+    },
+    "prefix-cache": {
+        "about": "8 shared 4K-token prefixes with different 512-token endings: prefix caching.",
+        "args": ["--dataset-name", "prefix_repetition",
+                 "--prefix-repetition-prefix-len", "4096",
+                 "--prefix-repetition-suffix-len", "512",
+                 "--prefix-repetition-num-prefixes", "8",
+                 "--prefix-repetition-output-len", "256"],  # fmt: skip
+        "num_prompts": 64,
+    },
+    "images": {
+        "about": "One synthetic image (256x256 or 720x1280) plus 512 random tokens per "
+        "request: image-encoder throughput.",
+        "args": ["--dataset-name", "random-mm", "--random-input-len", "512",
+                 "--random-output-len", "256",
+                 "--random-mm-base-items-per-request", "1",
+                 "--random-mm-limit-mm-per-prompt", '{"image": 1, "video": 0}'],  # fmt: skip
+        "num_prompts": 64,
+    },
+    "vision-arena": {
+        "about": "VisionArena-Chat: real user questions about real images.",
+        "args": ["--dataset-name", "hf", "--dataset-path", "lmarena-ai/VisionArena-Chat",
+                 "--hf-split", "train", "--hf-output-len", "512"],  # fmt: skip
+        "num_prompts": 128,
+    },
+}
+DEFAULT_BENCHMARK = "speed-1k"
+
+
+def build_bench_command(
+    recipe: dict,
+    base_url: str,
+    bench: str = DEFAULT_BENCHMARK,
+    max_concurrency: int = 16,
+    num_prompts: int | None = None,
+    temperature: float | None = None,
+    dataset_file: str | None = None,
+    result_dir: str | None = None,
+) -> list[str]:
+    """`vllm bench serve` for one named benchmark, against a running server.
+
+    num_prompts defaults to the benchmark's own count. temperature is sent with
+    every request when given; DSpark acceptance changes with it. dataset_file
+    is where the benchmark's download, if it has one, was saved.
+    """
+    if bench not in BENCHMARKS:
+        raise ValueError(f"unknown benchmark {bench!r}; choose from: {', '.join(BENCHMARKS)}")
+    spec = BENCHMARKS[bench]
+    if "download" in spec and not dataset_file:
+        raise ValueError(f"benchmark {bench} needs its dataset file: {spec['download'][0]}")
+    cmd = [
+        "vllm", "bench", "serve",
+        "--backend", "openai-chat", "--endpoint", "/v1/chat/completions",
+        "--base-url", base_url.rstrip("/"),
+        # The repo id is served as an alias, and the benchmark loads its tokenizer by it.
+        "--model", recipe["model"],
+        *(arg.replace("{file}", dataset_file or "") for arg in spec["args"]),
+        "--max-concurrency", str(max_concurrency),
+        "--num-prompts", str(num_prompts or spec["num_prompts"]),
+    ]  # fmt: skip
+    if temperature is not None:
+        cmd += ["--temperature", str(temperature)]
+    if result_dir:
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        cmd += [
+            "--save-result", "--result-dir", result_dir,
+            "--result-filename", f"{recipe['name']}-{bench}-{stamp}.json",
+        ]  # fmt: skip
+    return cmd
+
+
 def printable_command(cmd: list[str]) -> str:
     redacted = list(cmd)
     if "--api-key" in redacted:
@@ -830,6 +971,74 @@ def _require_cached_weights() -> None:
             )
 
 
+def _wait_until_healthy(url: str, timeout: int) -> None:
+    """Wait for a deployed server's /health, which starts it if it is cold."""
+    started = time.monotonic()
+    last = "no response"
+    while time.monotonic() - started < timeout:
+        try:
+            with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=150) as resp:
+                if resp.status == 200:
+                    print(f"Server healthy after {time.monotonic() - started:.0f}s", flush=True)
+                    return
+                last = f"HTTP {resp.status}"
+        except Exception as exc:
+            last = type(exc).__name__
+        time.sleep(10)
+    raise RuntimeError(f"{url} not healthy within {timeout}s (last: {last})")
+
+
+@app.function(
+    image=image,
+    volumes={HF_CACHE_DIR: hf_cache, VLLM_CACHE_DIR: vllm_cache},
+    secrets=hf_secrets + api_key_secrets,
+    timeout=4 * 60 * 60,
+)
+def benchmark(
+    url: str,
+    bench: str = DEFAULT_BENCHMARK,
+    max_concurrency: int = 16,
+    num_prompts: int = 0,
+    temperature: float = -1.0,
+):
+    """Run one named benchmark from a CPU container against a deployed URL.
+
+    bench is a key of BENCHMARKS (`RECIPE=<name> python serve.py` lists them).
+    num_prompts 0 means the benchmark's own default; a negative temperature
+    means the server's default sampling. The container is cheap, but the
+    requests start the server's GPUs, which are billed. It waits for a cold
+    start first, then saves the result JSON to the vllm-cache Volume under bench/.
+    """
+    if bench not in BENCHMARKS:
+        raise SystemExit(f"unknown benchmark {bench!r}; choose from: {', '.join(BENCHMARKS)}")
+    dataset_file = None
+    if "download" in BENCHMARKS[bench]:
+        source, name = BENCHMARKS[bench]["download"]
+        dataset_file = f"/tmp/{name}"
+        print(f"[benchmark] downloading {source}", flush=True)
+        urllib.request.urlretrieve(source, dataset_file)
+    _wait_until_healthy(url, RECIPE["startup_timeout"])
+    env = dict(os.environ)
+    if os.environ.get("VLLM_API_KEY"):
+        # vllm bench sends $OPENAI_API_KEY as the bearer token.
+        env["OPENAI_API_KEY"] = os.environ["VLLM_API_KEY"]
+    cmd = build_bench_command(
+        RECIPE,
+        url,
+        bench,
+        max_concurrency,
+        num_prompts or None,
+        temperature if temperature >= 0 else None,
+        dataset_file,
+        result_dir=f"{VLLM_CACHE_DIR}/bench",
+    )
+    print(f"[benchmark] {bench}: {BENCHMARKS[bench]['about']}", flush=True)
+    print(f"[benchmark] {printable_command(cmd)}", flush=True)
+    subprocess.run(cmd, env=env, check=True)
+    vllm_cache.commit()
+    print("[benchmark] result saved to the vllm-cache Volume under bench/", flush=True)
+
+
 def _check_vllm_version() -> None:
     """Fail on a vLLM release older than min_vllm_version.
 
@@ -926,3 +1135,15 @@ def serve():
 if __name__ == "__main__":
     print(printable_command(build_command(RECIPE, None)))
     print(describe_plan(RECIPE))
+    # BENCH=<name> prints another benchmark's command; BENCH=list describes them all.
+    chosen = os.environ.get("BENCH", DEFAULT_BENCHMARK)
+    if chosen == "list":
+        for name, spec in BENCHMARKS.items():
+            print(f"benchmark {name}: {spec['about']}")
+    elif chosen not in BENCHMARKS:
+        raise SystemExit(f"unknown BENCH {chosen!r}; choose from: {', '.join(BENCHMARKS)}")
+    else:
+        data = "<data>/" + BENCHMARKS[chosen]["download"][1] if "download" in BENCHMARKS[chosen] else None
+        bench_cmd = build_bench_command(RECIPE, "<url>", chosen, dataset_file=data)
+        print(f"benchmark ({chosen}): " + printable_command(bench_cmd))
+        print(f"other benchmarks: {', '.join(n for n in BENCHMARKS if n != chosen)}")
