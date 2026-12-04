@@ -1,0 +1,22 @@
+# A PersistentVolumeClaim (PVC) is a request for storage. Applying this one makes
+# the FSx driver create the file system (about 10 to 15 minutes) and bills it
+# from then on, around the clock, until the PVC is deleted. Step 4 of
+# k8s/README.md.
+#
+#   kubectl apply -f k8s/03-weights-pvc.yaml
+#   kubectl get pvc -n inkling -w        # wait for STATUS Bound
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: inkling-weights
+  namespace: inkling
+spec:
+  accessModes:
+    - ReadWriteMany                  # many pods on many nodes can mount it at once
+  storageClassName: fsx-lustre-weights
+  resources:
+    requests:
+      # FSx for Lustre sizes are 1.2 TiB, 2.4 TiB, then steps of 2.4 TiB. The
+      # weights are 394 GB, so the smallest size holds one revision three times.
+      storage: 1200Gi

@@ -1,0 +1,6 @@
+# A namespace is a folder for Kubernetes objects. Everything for Inkling goes in
+# this one, so it is easy to list and to delete.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: inkling

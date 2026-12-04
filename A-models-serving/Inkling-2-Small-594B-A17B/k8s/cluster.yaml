@@ -1,0 +1,91 @@
+# eksctl cluster definition for serving Inkling 2 Small on Amazon EKS.
+# Step 2 of k8s/README.md. NOT YET CREATED OR TESTED.
+#
+#   eksctl create cluster -f k8s/cluster.yaml
+#
+# It creates the cluster, one small CPU node group for the system pods (KServe,
+# drivers, the weight-loading Job) and one GPU node group that starts EMPTY.
+# You scale the GPU group up in step 8, when everything else is ready, so GPU
+# billing starts as late as possible.
+#
+# Change the region and zone to where you have GPU capacity. Everything that
+# stores or loads the weights (the GPU nodes and the FSx for Lustre file
+# system) must be in the SAME availability zone: FSx for Lustre lives in one
+# zone, and reading it from another is slow and billed per GB.
+
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: inkling
+  region: us-east-1
+  # KServe 0.21 needs Kubernetes 1.32 or newer. Without `version`, eksctl uses
+  # its current default, which is newer than that.
+
+availabilityZones: [us-east-1a, us-east-1b]   # EKS needs two; the GPUs use the first
+
+# Lets a pod use an IAM role without storing keys (the weight-loading Job reads
+# your S3 bucket this way).
+addons:
+  - name: eks-pod-identity-agent
+
+iam:
+  withOIDC: true   # needed for the FSx driver's IAM role in step 3
+
+managedNodeGroups:
+  # Always on: runs KServe, cert-manager, the storage drivers and the Job.
+  - name: system
+    instanceType: m7i.2xlarge        # 8 vCPU, 32 GiB
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+    availabilityZones: [us-east-1a]
+    volumeSize: 100
+
+  # H200 nodes for inkling-2-small-h200-tp4: 8 x H200 (1,128 GB) per node.
+  # eksctl picks the NVIDIA GPU node image and installs the NVIDIA device
+  # plugin, which is what makes `nvidia.com/gpu` requestable by pods.
+  - name: gpu-h200
+    instanceType: p5en.48xlarge
+    desiredCapacity: 0               # scaled to 1 in step 8
+    minSize: 0
+    maxSize: 1
+    availabilityZones: [us-east-1a]  # same zone as the FSx file system
+    volumeSize: 200                  # room for the vLLM container image
+    labels:
+      workload: inkling
+    taints:
+      # Keeps ordinary pods off the GPU nodes. The InferenceService tolerates it.
+      - key: nvidia.com/gpu
+        value: present
+        effect: NoSchedule
+    # These instance types are rarely available on demand. If you bought a
+    # Capacity Block for ML, uncomment and fill in its id; the block's zone
+    # must be the zone above.
+    # capacityReservation:
+    #   capacityReservationTarget:
+    #     capacityReservationID: cr-0123456789abcdef0
+    # instanceMarketOptions:
+    #   marketType: capacity-block
+
+  # B200 nodes for inkling-2-small-b200-tp4 and -tp8: 8 x B200 (1,432 GB) per
+  # node. Delete this group if you only use H200, or the one above if you only
+  # use B200.
+  - name: gpu-b200
+    instanceType: p6-b200.48xlarge
+    desiredCapacity: 0
+    minSize: 0
+    maxSize: 1
+    availabilityZones: [us-east-1a]
+    volumeSize: 200
+    labels:
+      workload: inkling
+    taints:
+      - key: nvidia.com/gpu
+        value: present
+        effect: NoSchedule
+    # capacityReservation:
+    #   capacityReservationTarget:
+    #     capacityReservationID: cr-0123456789abcdef0
+    # instanceMarketOptions:
+    #   marketType: capacity-block

@@ -1,0 +1,39 @@
+# A StorageClass tells Kubernetes HOW to create storage on request. This one
+# creates an Amazon FSx for Lustre file system: a fast shared file system that
+# many nodes can mount at once. Step 4 of k8s/README.md.
+#
+# ${SUBNET_ID} and ${FSX_SECURITY_GROUP} are filled in by envsubst:
+#
+#   envsubst < k8s/02-fsx-storageclass.yaml | kubectl apply -f -
+#
+# Nothing is created or billed until the PersistentVolumeClaim in
+# 03-weights-pvc.yaml asks for a volume of this class.
+
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fsx-lustre-weights
+provisioner: fsx.csi.aws.com
+parameters:
+  # FSx for Lustre lives in ONE subnet, so in one availability zone. Use the
+  # private subnet in the zone of the GPU nodes.
+  subnetId: ${SUBNET_ID}
+  securityGroupIds: ${FSX_SECURITY_GROUP}
+  # PERSISTENT_2: SSD storage that survives restarts and replaces failed disks.
+  # (SCRATCH_2 is cheaper but loses the data if a file server fails.)
+  deploymentType: PERSISTENT_2
+  # Disk throughput in MB/s for each TiB of storage: 125, 250, 500 or 1000.
+  # With the 1.2 TiB below, 500 gives about 600 MB/s, so a cold start reads the
+  # 394 GB of weights in roughly 11 minutes; 1000 halves that and costs more.
+  perUnitStorageThroughput: "500"
+  # Lustre version. The node image's Lustre client needs 2.15 on recent kernels.
+  fileSystemTypeVersion: "2.15"
+  dataCompressionType: "NONE"       # the weights are already quantized; LZ4 gains nothing
+  automaticBackupRetentionDays: "0" # no backups: the bucket or Hugging Face is the source
+  extraTags: "project=inkling"
+mountOptions:
+  - flock                            # file locking, which the Hugging Face downloader uses
+# Delete: removing the PersistentVolumeClaim deletes the file system and stops
+# its billing. Change to Retain if you want it to survive that.
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
