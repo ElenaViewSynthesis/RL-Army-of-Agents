@@ -1,0 +1,63 @@
+# An InferenceService is the thing KServe actually runs: "serve this model, with
+# this runtime, on this hardware". KServe turns it into a Deployment (the pod),
+# a Service (a stable address inside the cluster) and the weights mount.
+# Step 8 of k8s/README.md. NOT YET DEPLOYED OR TESTED.
+#
+# Inkling 2 Small (NVFP4) on four B200s: TP4 attention, EP4 experts, 262,144-token context.
+# Same shape as one GB200 tray, the configuration upstream verified. Uses 4 of
+# the node's 8 GPUs. A 1M-token context does not fit at TP4.
+# Same flags as ../recipes/inkling-2-small-b200-tp4.yaml.
+#
+#   kubectl apply -f k8s/06-inkling-2-small-b200-tp4.yaml
+#   kubectl get inferenceservice -n inkling -w     # wait for READY True
+#
+# The GPU node is billed from the moment it is scaled up (step 8), whether or
+# not this is applied, so apply it as soon as the node is ready.
+
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: inkling-2-small-b200-tp4
+  namespace: inkling
+  annotations:
+    # "Standard" = plain Kubernetes Deployment and Service, no Knative. It does
+    # not scale to zero: one replica stays up until you delete this object.
+    serving.kserve.io/deploymentMode: Standard
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    # Replace the old pod before starting the new one. The default (start new,
+    # then stop old) would need twice the GPUs during an update.
+    deploymentStrategy:
+      type: Recreate
+    # Run only on this GPU instance type, and accept the taint that keeps other
+    # pods off the GPU nodes (see cluster.yaml).
+    nodeSelector:
+      node.kubernetes.io/instance-type: p6-b200.48xlarge
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+    model:
+      modelFormat:
+        name: inkling
+      runtime: vllm-inkling          # 05-servingruntime.yaml
+      # pvc://<claim name>/<folder in the file system>. KServe mounts that folder
+      # of the FSx for Lustre volume at /mnt/models, read-only. Nothing is
+      # copied at start: the load-weights Job filled it once.
+      storageUri: pvc://inkling-weights/thinkingmachines/Inkling-2-Small/885d78bfca61a7e9a498e33cfa7ad35850533b8c
+      env:
+        - name: TENSOR_PARALLEL_SIZE   # must equal the GPU count below
+          value: "4"
+        - name: MAX_MODEL_LEN
+          value: "262144"
+      resources:
+        requests:
+          cpu: "48"
+          memory: 384Gi
+          nvidia.com/gpu: "4"
+        limits:
+          cpu: "48"
+          memory: 384Gi
+          nvidia.com/gpu: "4"

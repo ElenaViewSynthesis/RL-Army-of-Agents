@@ -1,0 +1,92 @@
+# A ServingRuntime is KServe's description of HOW to run a model server: which
+# container image, which command, which port. It runs nothing by itself. Each
+# InferenceService in 06-*.yaml refers to this one and adds its own hardware
+# case (GPU count and context length). Step 7 of k8s/README.md.
+#
+#   kubectl apply -f k8s/05-servingruntime.yaml
+#
+# The command is the same `vllm serve` command the recipes in ../recipes
+# resolve to; `python k8s/check_manifests.py` checks that they still match.
+
+apiVersion: serving.kserve.io/v1alpha1
+kind: ServingRuntime
+metadata:
+  name: vllm-inkling
+  namespace: inkling
+spec:
+  supportedModelFormats:
+    - name: inkling
+      version: "2"
+      autoSelect: false              # used only when an InferenceService names it
+  containers:
+    - name: kserve-container         # KServe looks for the container with this name
+      # Inkling 2 Small needs vLLM 0.35.0, not yet released: the nightly image
+      # (CUDA 13.2). Pin a digest (vllm/vllm-openai@sha256:...) once one works.
+      image: vllm/vllm-openai:nightly
+      command: ["/bin/sh", "-c"]
+      args:
+        # KServe mounts the weights folder from the storageUri at /mnt/models,
+        # read-only. {{.Name}} is replaced by the InferenceService's name, which
+        # becomes the model name clients use; the Hugging Face id is an alias.
+        - |
+          set -eu
+          test -f /mnt/models/.verified || {
+            echo "The weights in /mnt/models have not passed their hash check."
+            echo "Run the load-weights Job (k8s/04-load-weights-*.yaml) first."
+            exit 1
+          }
+          set -- vllm serve /mnt/models \
+            --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" \
+            --max-num-seqs 256 \
+            --enable-batch-sharded-sampling \
+            --reasoning-parser inkling \
+            --enable-auto-tool-choice --tool-call-parser inkling \
+            --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+            --max-model-len "$MAX_MODEL_LEN" \
+            --served-model-name {{.Name}} thinkingmachines/Inkling-2-Small \
+            --host 0.0.0.0 --port 8000
+          echo "command: $*"
+          exec "$@"
+      env:
+        # Defaults; each InferenceService overrides these two.
+        - name: TENSOR_PARALLEL_SIZE   # also the expert-parallel size for this model
+          value: "4"
+        - name: MAX_MODEL_LEN
+          value: "131072"
+        - name: HF_HUB_OFFLINE         # the weights are local; never contact Hugging Face
+          value: "1"
+        # vLLM reads this itself and then requires it as the bearer token.
+        # Optional: without the Secret the server accepts requests without a key.
+        #   kubectl create secret generic vllm-api-key -n inkling \
+        #     --from-literal=VLLM_API_KEY=$(openssl rand -hex 32)
+        - name: VLLM_API_KEY
+          valueFrom:
+            secretKeyRef: {name: vllm-api-key, key: VLLM_API_KEY, optional: true}
+      ports:
+        - containerPort: 8000          # vLLM's OpenAI-compatible API
+          protocol: TCP
+      # Loading 394 GB takes a long time. The startup probe gives it up to an
+      # hour (120 x 30 s) before Kubernetes restarts the container; the other
+      # two probes only begin once it has passed.
+      startupProbe:
+        httpGet: {path: /health, port: 8000}
+        periodSeconds: 30
+        failureThreshold: 120
+      readinessProbe:                  # ready = may receive requests
+        httpGet: {path: /health, port: 8000}
+        periodSeconds: 10
+        failureThreshold: 3
+      livenessProbe:                   # not alive = restart the container
+        httpGet: {path: /health, port: 8000}
+        periodSeconds: 30
+        failureThreshold: 6
+      volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    # vLLM's tensor-parallel workers exchange data through shared memory. The
+    # default /dev/shm in a container is 64 MB, far too small.
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Gi
