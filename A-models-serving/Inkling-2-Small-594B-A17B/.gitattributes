@@ -1,2 +1,5 @@
 # Shell scripts run on Linux; CRLF line endings break bash.
 *.sh text eol=lf
+# The Kubernetes manifests embed shell scripts that run in Linux pods, so they
+# must keep LF endings even when checked out and applied from Windows.
+k8s/*.yaml text eol=lf
