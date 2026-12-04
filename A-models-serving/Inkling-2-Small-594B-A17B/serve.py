@@ -683,7 +683,8 @@ def upload_with_manifest(src: Path, dst: Path, expected: Expected) -> dict[str, 
     if problems:
         raise RuntimeError("upload failed, no manifest written:\n  " + "\n  ".join(problems))
     hashes = {rel: got for rel, got, _ in results}
-    (dst / MANIFEST).write_text(format_manifest(hashes), encoding="utf-8")
+    # LF endings on every platform: sha256sum -c cannot read CRLF.
+    (dst / MANIFEST).write_text(format_manifest(hashes), encoding="utf-8", newline="\n")
     return hashes
 
 
