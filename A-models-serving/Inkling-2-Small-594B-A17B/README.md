@@ -461,6 +461,20 @@ the defaults. The weights download into the Hugging Face cache on first start
 (about 394 GB). If you change a recipe's YAML file, update its script to match:
 `DRY_RUN=1` should print the same command as `RECIPE=<name> python serve.py`.
 
+### On Kubernetes with KServe and FSx for Lustre
+
+`k8s/` serves the same three cases on Amazon EKS. The weights are copied once
+into a shared high-speed file system (Amazon FSx for Lustre) by a Job that
+checks every hash, and KServe mounts that file system into each vLLM server, so
+a cold start never downloads anything. `k8s/README.md` is a step-by-step guide
+that assumes no Kubernetes or KServe experience: tools, cluster, storage,
+KServe, loading the weights, starting a GPU node, testing, and deleting
+everything, with what each step costs. It has not been run on a cluster yet.
+
+```bash
+python k8s/check_manifests.py    # the Kubernetes command still matches the recipes
+```
+
 ### Without vLLM (Transformers)
 
 ```python
@@ -498,6 +512,9 @@ recipes/_schema.md                    recipe field reference
 recipes/inkling-2-small-b200-tp4.yaml   Modal recipe (+ .sh: same command, no Modal)
 recipes/inkling-2-small-b200-tp8.yaml   Modal recipe (+ .sh)
 recipes/inkling-2-small-h200-tp4.yaml   Modal recipe (+ .sh)
+k8s/README.md                         step-by-step guide: EKS, KServe, FSx for Lustre
+k8s/cluster.yaml, k8s/0*.yaml         cluster, storage, weight-loading Jobs, runtime, one service per case
+k8s/check_manifests.py                checks the manifests against the recipes
 scripts/smoke_test.py                 checks against a deployed URL
 scripts/chat.py                       terminal chat client
 scripts/benchmark.sh                  named benchmarks (SPEED-Bench, Spec-Bench, ...) against any server
