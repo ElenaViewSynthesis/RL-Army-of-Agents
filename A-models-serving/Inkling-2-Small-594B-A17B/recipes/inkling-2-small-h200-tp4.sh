@@ -20,8 +20,8 @@
 #   PORT, HOST       default 8000 and 0.0.0.0
 #   MAX_MODEL_LEN    default 131072
 #   SPEC_DECODING=0  turn DSpark off
-#   TOOL_CALLING=1   turn on the inkling tool-call parser (opt-in upstream:
-#                    unit-tested, not benchmarked end to end)
+#   TOOL_CALLING=0   turn off the inkling tool-call parser (on by default;
+#                    opt-in upstream: unit-tested, not benchmarked end to end)
 set -euo pipefail
 
 NAME=inkling-2-small-h200-tp4
@@ -33,7 +33,7 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
 PORT=${PORT:-8000}
 HOST=${HOST:-0.0.0.0}
 SPEC_DECODING=${SPEC_DECODING:-1}
-TOOL_CALLING=${TOOL_CALLING:-0}
+TOOL_CALLING=${TOOL_CALLING:-1}
 
 args=(
   --tensor-parallel-size "$TP"

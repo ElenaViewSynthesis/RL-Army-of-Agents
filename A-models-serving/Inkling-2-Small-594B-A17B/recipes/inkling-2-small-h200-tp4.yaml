@@ -44,7 +44,7 @@ max_model_len: 131072       # upstream value (active)
 
 features:
   reasoning: true
-  tool_calling: false   # opt-in upstream: the parser is unit-tested, not benchmarked end to end
+  tool_calling: true    # opt-in upstream: the parser is unit-tested, not benchmarked end to end
   spec_decoding: true
 
 reasoning_parser: inkling

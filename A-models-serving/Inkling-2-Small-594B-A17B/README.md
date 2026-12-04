@@ -32,6 +32,16 @@ Model: [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachine
 
 LoRA adapters are supported on the attention projections and the routed experts. Expert adapters need BF16 expert weights; with the NVFP4/MXFP8 experts of this checkpoint, use attention-only adapters.
 
+## Tool calling
+
+Tool calling uses the `inkling` tool-call parser. Upstream makes it opt-in,
+because the parser is unit-tested but not benchmarked end to end. Every recipe
+here opts in with `features.tool_calling: true`, and the shell scripts default
+to `TOOL_CALLING=1`; both add
+`--enable-auto-tool-choice --tool-call-parser inkling`. To turn it off, set
+`features.tool_calling: false` in a recipe, or `TOOL_CALLING=0` for a script.
+Check it with the smoke test's `--tools` option.
+
 ## Configurations
 
 Verified on GB200 with DSpark and the reasoning parser enabled:
@@ -57,8 +67,9 @@ does, add:
   --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
 ```
 
-The `inkling-2-small-b200-tp4` recipe below runs this command with DSpark
-included. To run it without DSpark, set `features.spec_decoding: false`.
+The `inkling-2-small-b200-tp4` recipe below runs this command with DSpark and
+tool calling added. To run exactly this command, set
+`features.spec_decoding: false` and `features.tool_calling: false`.
 
 ### Tensor parallel and context length
 
@@ -89,7 +100,7 @@ every field.
 | `inkling-2-small-h200-tp4` | 4 × H200 | TP4 / EP4 | 131,072 | upstream's default H200 config | untested here |
 
 All three serve the NVFP4 checkpoint pinned to revision `885d78bf`, with
-reasoning (`inkling` parser) and DSpark on:
+reasoning and tool calling (both `inkling` parsers) and DSpark on:
 
 ```
 --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
@@ -97,9 +108,8 @@ reasoning (`inkling` parser) and DSpark on:
 
 DSpark lives in the main checkpoint (`mtp.safetensors`), so there is no separate
 draft model to download. Upstream recommends probabilistic drafting: greedy
-drafting accepts 15-25% fewer tokens at temperature 1.0. Tool calling
-(`inkling` parser) is configured but off, because upstream marks it opt-in and
-only unit-tested; set `features.tool_calling: true` to enable it.
+drafting accepts 15-25% fewer tokens at temperature 1.0. Tool calling is on
+even though upstream marks it opt-in; see "Tool calling" above.
 
 ### Why no GB200 recipe
 
@@ -341,7 +351,8 @@ python scripts/chat.py --url <same URL> --model inkling-2-small-b200-tp4
 ```
 
 The smoke test checks health, `/v1/models`, chat, an image question, reasoning
-and streaming speed. Add `--tools` once tool calling is on. Images go through
+and streaming speed. Add `--tools` to also check a tool call; every recipe has
+tool calling on. Images go through
 the OpenAI API as `image_url` content parts:
 
 ```python
@@ -375,7 +386,7 @@ DRY_RUN=1 bash recipes/inkling-2-small-b200-tp4.sh      # print the command only
 
 Each script checks that the machine has enough GPUs and warns when
 `VLLM_API_KEY` is unset; vLLM reads that variable itself. `PORT`, `HOST`,
-`MAX_MODEL_LEN`, `SPEC_DECODING=0` (DSpark off) and `TOOL_CALLING=1` override
+`MAX_MODEL_LEN`, `SPEC_DECODING=0` (DSpark off) and `TOOL_CALLING=0` (tool calling off) override
 the defaults. The weights download into the Hugging Face cache on first start
 (about 394 GB). If you change a recipe's YAML file, update its script to match:
 `DRY_RUN=1` should print the same command as `RECIPE=<name> python serve.py`.

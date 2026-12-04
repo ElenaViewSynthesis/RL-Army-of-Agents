@@ -47,7 +47,7 @@ max_model_len: 262144       # about 16.1 GiB per GPU (active, upstream value)
 
 features:
   reasoning: true
-  tool_calling: false   # opt-in upstream: the parser is unit-tested, not benchmarked end to end
+  tool_calling: true    # opt-in upstream: the parser is unit-tested, not benchmarked end to end
   spec_decoding: true
 
 reasoning_parser: inkling
