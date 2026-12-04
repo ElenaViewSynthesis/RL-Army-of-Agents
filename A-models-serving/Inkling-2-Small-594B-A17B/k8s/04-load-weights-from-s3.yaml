@@ -1,0 +1,78 @@
+# A Job runs a pod once, to completion. This one copies the weights from your S3
+# bucket into the FSx for Lustre file system and checks every file against the
+# bucket's SHA256SUMS manifest. Step 6 of k8s/README.md, option A.
+#
+# Use it when the bucket already holds the copy that `modal run serve.py::mirror`
+# creates (the pinned revision plus SHA256SUMS). Without a bucket, use
+# 04-load-weights-from-hf.yaml instead.
+#
+#   export WEIGHTS_URI=s3://<bucket>/thinkingmachines/Inkling-2-Small/885d78bf
+#   envsubst '${WEIGHTS_URI}' < k8s/04-load-weights-from-s3.yaml | kubectl apply -f -
+#   kubectl logs -n inkling job/load-weights -f
+#
+# It runs on a CPU node. Rerunning is safe: `aws s3 sync` copies only what is
+# missing or different, and the check runs again over everything.
+
+# The identity the Job's pod runs as. Step 6 links it to an IAM role that may
+# read the bucket (EKS Pod Identity), so no access keys are stored anywhere.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: weights-loader
+  namespace: inkling
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: load-weights
+  namespace: inkling
+spec:
+  backoffLimit: 2                    # retry a failed pod twice, then give up
+  ttlSecondsAfterFinished: 604800    # keep the finished Job and its logs for a week
+  template:
+    spec:
+      serviceAccountName: weights-loader
+      restartPolicy: Never
+      containers:
+        - name: load
+          image: public.ecr.aws/aws-cli/aws-cli:latest
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              DEST=/fsx/$MODEL/$REVISION
+              mkdir -p "$DEST"
+              rm -f "$DEST/.verified"          # not verified until the check below passes
+
+              echo "Copying $WEIGHTS_URI -> $DEST"
+              aws configure set default.s3.max_concurrent_requests 64
+              aws configure set default.s3.multipart_chunksize 64MB
+              aws s3 sync "$WEIGHTS_URI" "$DEST" --only-show-errors
+
+              test -s "$DEST/SHA256SUMS" || {
+                echo "No SHA256SUMS at $WEIGHTS_URI: it is not a complete mirror."; exit 1; }
+              echo "Checking $(wc -l < "$DEST/SHA256SUMS") files against SHA256SUMS ..."
+              cd "$DEST"
+              # Any mismatch or missing file fails the Job. One file at a time, so
+              # this takes a while for 394 GB.
+              sha256sum -c --quiet SHA256SUMS
+
+              date -u +%Y-%m-%dT%H:%M:%SZ > .verified
+              echo "All hashes match. $(du -sh . | cut -f1) in $DEST"
+          env:
+            - name: WEIGHTS_URI
+              value: ${WEIGHTS_URI}
+            - name: MODEL
+              value: thinkingmachines/Inkling-2-Small
+            - name: REVISION
+              value: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+          resources:
+            requests: {cpu: "6", memory: 16Gi}
+            limits: {memory: 24Gi}
+          volumeMounts:
+            - name: weights
+              mountPath: /fsx
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: inkling-weights

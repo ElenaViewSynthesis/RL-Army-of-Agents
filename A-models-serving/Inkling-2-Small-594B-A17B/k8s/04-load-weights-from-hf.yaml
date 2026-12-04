@@ -1,0 +1,104 @@
+# A Job runs a pod once, to completion. This one downloads the pinned revision
+# from Hugging Face straight into the FSx for Lustre file system and checks
+# every file against Hugging Face's own hashes. Step 6 of k8s/README.md,
+# option B: use it when you have no bucket copy.
+#
+#   kubectl apply -f k8s/04-load-weights-from-hf.yaml
+#   kubectl logs -n inkling job/load-weights -f
+#
+# It runs on a CPU node and needs no AWS permissions. Rerunning is safe: only
+# missing files are downloaded again, and the check runs again over everything.
+# A file that fails the check is deleted, so the next run fetches it again.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: load-weights
+  namespace: inkling
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 604800
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: load
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              pip install --quiet --no-cache-dir huggingface_hub hf_transfer
+              exec python - <<'EOF'
+              import hashlib, os, sys, time
+              from concurrent.futures import ThreadPoolExecutor
+              from pathlib import Path
+              from huggingface_hub import HfApi, snapshot_download
+
+              repo, revision = os.environ["MODEL"], os.environ["REVISION"]
+              dest = Path("/fsx") / repo / revision
+              marker = dest / ".verified"
+              marker.unlink(missing_ok=True)   # not verified until the check below passes
+
+              print(f"Downloading {repo} @ {revision} -> {dest}", flush=True)
+              snapshot_download(repo, revision=revision, local_dir=str(dest), max_workers=16)
+
+              def digest(path, algorithm):
+                  # sha256, or git's blob id for the small files stored without LFS.
+                  h = hashlib.sha256() if algorithm == "sha256" else hashlib.sha1()
+                  if algorithm == "git-sha1":
+                      h.update(b"blob %d\0" % path.stat().st_size)
+                  with open(path, "rb") as f:
+                      while chunk := f.read(64 * 1024 * 1024):
+                          h.update(chunk)
+                  return h.hexdigest()
+
+              def check(sibling):
+                  path = dest / sibling.rfilename
+                  algorithm, want = ("sha256", sibling.lfs.sha256) if sibling.lfs else ("git-sha1", sibling.blob_id)
+                  if not path.is_file():
+                      return sibling.rfilename, None, "missing"
+                  if digest(path, algorithm) != want:
+                      path.unlink()
+                      return sibling.rfilename, None, f"{algorithm} mismatch (deleted)"
+                  sha256 = want if algorithm == "sha256" else digest(path, "sha256")
+                  print(f"  ok  {sibling.rfilename}", flush=True)
+                  return sibling.rfilename, sha256, None
+
+              files = HfApi().model_info(repo, revision=revision, files_metadata=True).siblings
+              print(f"Checking {len(files)} files against Hugging Face's hashes ...", flush=True)
+              with ThreadPoolExecutor(8) as pool:
+                  results = list(pool.map(check, files))
+              problems = [f"{name}: {problem}" for name, _, problem in results if problem]
+              if problems:
+                  sys.exit("Hash check failed; run the Job again:\n  " + "\n  ".join(problems))
+
+              # Same manifest format `mirror` writes, so `sha256sum -c SHA256SUMS` works here too.
+              (dest / "SHA256SUMS").write_text(
+                  "".join(f"{sha256}  {name}\n" for name, sha256, _ in sorted(results)),
+                  newline="\n")
+              marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+              print(f"All hashes match. {len(files)} files in {dest}", flush=True)
+              EOF
+          env:
+            - name: MODEL
+              value: thinkingmachines/Inkling-2-Small
+            - name: REVISION
+              value: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+            - name: HF_HUB_ENABLE_HF_TRANSFER
+              value: "1"
+            # The model is public. For a gated one: kubectl create secret generic
+            # huggingface -n inkling --from-literal=HF_TOKEN=hf_...
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: huggingface, key: HF_TOKEN, optional: true}
+          resources:
+            requests: {cpu: "6", memory: 16Gi}
+            limits: {memory: 24Gi}
+          volumeMounts:
+            - name: weights
+              mountPath: /fsx
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: inkling-weights
