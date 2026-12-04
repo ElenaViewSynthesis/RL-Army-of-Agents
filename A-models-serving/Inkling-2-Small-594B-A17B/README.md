@@ -14,7 +14,7 @@ Model: [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachine
 
 - Routed experts are NVFP4 in layers 0-39 and MXFP8 in layers 40-47.
 - Attention, routers, attention-residual queries and the LM head are BF16/FP32.
-- About 393 GB on disk, including the 3.2 GB DSpark draft.
+- About 393 GB on disk, including the 3.4 GB `mtp.safetensors` (the DSpark speculator).
 - Blackwell quantizes expert activations to the same format as the weights.
   Hopper keeps them in BF16 (W4A16/W8A16).
 
