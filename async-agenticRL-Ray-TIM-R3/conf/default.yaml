@@ -1,0 +1,395 @@
+# Default configuration parameters for Coda. Users shall not edit this file.
+
+run_mode: default  # or "train-only" or "rollout-only" or "sft"
+seed: 42
+colocate: true
+checkpoint_path: ???  # Training model ckpt base dir: both output and resume input. The latest step is found via latest_checkpointed_iteration.txt.
+hf_model_path: ???
+rollout_data_path: ./rollout_data  # rollout-only / train-only data dir
+# Reference model weights, read-only. Set exactly one when algorithm.ref_kl.enable=true.
+ref_dist_ckpt_path: null  # One concrete dist_ckpt dir, e.g. /path/to/run/train_step_100/dist_ckpt (preferred)
+ref_hf_model_path: null   # HF weights path (alternative)
+total_steps: 3000
+log_level: INFO  # DEBUG INFO WARNING ERROR CRITICAL
+
+fully_async:
+  enable: false
+  sliding_window: no-window  # no-window | window-gated | windowed-fifo
+  stale_steps: 0
+
+# Default values for each entry in data_sources below. Every data_source_unit
+# inherits these defaults; per-unit overrides take precedence.
+data_source:
+  sandbox:
+    type: none
+    # concurrent multi-turn attempts; 0 = unlimited.
+    max_concurrency: 0
+  dataset:
+    # Path to the prompt dataset file (.jsonl or .parquet), or to a directory containing such files
+    # (all of them are read, in sorted path order).
+    # Supports an optional row-slice suffix, e.g. "data.jsonl@[0:1000]" or "data.jsonl@[-100:]" (last 100 rows).
+    prompt_data_path: ???
+    # Path to this source's eval split, in the same format as prompt_data_path.
+    # Null disables eval for this source; eval also requires rollout.eval.interval > 0.
+    eval_prompt_data_path: null
+
+    # Maximum number of characters allowed per prompt. Samples that exceed this limit are dropped during loading. Set
+    # to null to disable filtering.
+    max_prompt_len: null
+
+    # Maximum estimated vision tokens summed over all images of one prompt. Samples above it are dropped during
+    # loading. Independent of max_prompt_len (text characters only).
+    max_image_tokens: null
+
+    # Dataset column names
+    input_key: ???            # Column holding the prompt text or message list.
+    label_key: ???            # Column holding the ground-truth label. null = disabled.
+    metadata_key: metadata    # Column holding per-row metadata dicts.
+
+    shuffle: true
+
+    # Multimodal columns, e.g. {image: images}: the "images" column holds one data URI per <image>
+    # placeholder in the prompt text. Requires multimodal.enable=true. null = text-only dataset.
+    multimodal_keys: null
+
+    # Registered name of a raw-record pre-processor, applied to every dataset record before messages are built.
+    # Pre-processors are registered via @register_data_pre_processor("name") in
+    # coda/data_factory/data_pre_processor.py. Built-ins: "gsm8k" (appends the "#### <answer>" format instruction),
+    # "bcp" (decrypts and reshapes raw BrowseComp-Plus rows), and "r2e_gym" (reshapes raw R2E-Gym-Subset rows into
+    # the prompt/metadata layout the mini-swe agent reads).
+    # Set to null to disable pre-processing.
+    data_pre_processor: null
+
+    # ── Buffer (RolloutDataSourceWithBuffer only) ─────────────────────────────
+    # Registered name of buffer-replay-strategy function. Strategies are registered via
+    # @register_buffer_replay_strategy("name") in coda/data_factory/data_source.py. Built-in strategy: "fifo" (pops the
+    # oldest groups). Set to null to use the default "fifo" strategy.
+    buffer_replay_strategy: null
+  agent:
+    name: null  # null = no agent (single_turn); required for multi_turn
+
+  reward:
+    name: ???
+    group_rm: false  # true: score each prompt group with RewardFunction.group_rm once all its trajectories finish
+  teacher_name: ""
+  max_response_len_per_trajectory: 32768  # cap on response-area tokens (LLM replies + tool responses) per attempt. Single-turn uses this as request max_tokens; multi-turn agents receive it and choose their own per-call max_tokens.
+  # run_mode=sft only: keep the first sft_max_seq_len tokens of each rendered conversation (null = no limit).
+  sft_max_seq_len: null
+  num_prompts_per_step: 64
+  num_trajectories_per_prompt: 8
+  completion_params: {}
+  # Optional per-data-source SGLang /generate sampling_params.
+  # Common overrides (uncomment only when needed):
+  #   top_p: 0.9
+  #   top_k: 50  # -1 disables top-k filtering
+  #   min_p: 0.05
+  #   repetition_penalty: 1.05
+  #   stop: ["<stop sequence>"]
+  # Router owns temperature and max_new_tokens. For DeepSeek-V4/V4.1,
+  # skip_special_tokens is also forced to false; do not set them here.
+  # Complete version-specific schema: sglang.srt.sampling.sampling_params.SamplingParams.
+
+data_sources:
+  - ${data_source}
+
+# Multimodal (image) training. When enabled, rollout.sglang_args.enable_multimodal is set automatically.
+multimodal:
+  enable: false
+  modalities: [image]     # only image is implemented; video / audio are reserved
+
+rollout:
+  partial: false
+  mask_offpolicy_in_partial_rollout: false
+  use_fault_tolerance: false
+  retry_limit: 3
+  backend: sglang
+  num_gpus_per_node: 8
+  env_vars:
+    # Idle keep-alive (s) of SGLang's HTTP server; checked against rollout_client_keepalive_seconds.
+    SGLANG_TIMEOUT_KEEP_ALIVE: "30"
+  sglang_args:                # Dict of SGLang ``ServerArgs`` fields.
+    mem_fraction_static: 0.8
+    disable_cuda_graph: true
+    disable_custom_all_reduce: true
+    load_format: dummy #  dummy/auto
+  sglang_replicas:
+    # Each group's GPU budget is num_nodes * rollout.num_gpus_per_node.
+    # To share a physical node between prefill and decode, set num_gpus_per_node
+    # to the per-group GPU count and give each group num_nodes: 1.
+    regular:
+      num_nodes: 1                # Number of nodes allotted to this replica group.
+      num_gpus_per_replica: 8     # Total number of GPUs for per replica.
+    prefill:
+      num_nodes: 0                # Number of nodes allotted to this replica group.
+      num_gpus_per_replica: 8     # Total number of GPUs for per replica.
+    decode:
+      num_nodes: 0                # Number of nodes allotted to this replica group.
+      num_gpus_per_replica: 8     # Total number of GPUs for per replica.
+      sglang_args:                # override rollout.sglang_args
+        disable_cuda_graph: false
+
+  sampler:
+    name: "dynamic"         # dynamic sampling (only supported value)
+    num_oversample: 0
+    refill_ratio: 2         # refill prompts = need_refill_number * refill_ratio
+    max_refill_count: 256   # the max number of prompts will refill to rollout
+    timeout: 7200           # wait time for rollout prompt process, if exceeded, will abort current rollout and trigger next rollout
+
+  # Override: same-name key overwrites (e.g. "reward: false" to disable, "reward: {}" dict to enable with params); new keys append.
+  filter:
+    status:              # default enable, drop groups containing any FAILED trajectory
+    # reward: {}         # default disable, drop groups with uniform rewards (no contrastive signal)
+
+  eval:
+    interval: -1        # run eval every N steps; <=0 disables it
+    temperature: null   # eval sampling temperature; null = reuse trainer.temperature
+
+agentflow:
+  dump_trajectory_path: ""
+  sandbox_cleanup_timeout_seconds: 60 # Max time spent deleting live sandboxes when the trainer exits.
+  # Ray actors that run agent attempts out of process. Agent work is pure Python, so
+  # doing it in the driver process caps rollout throughput however many trajectories
+  # are in flight. Set 0 to keep agents in the driver process.
+  agent_workers: 8
+  # Per Ray actor: max concurrent attempts, and size of its default executor (asyncio.to_thread).
+  agent_worker_max_concurrency: 512
+  router:
+    ip: "" # When empty (default), the router auto-resolves to the local machine's routable IP at runtime.
+    port: 0 # When zero, the router auto-assigns a free port at runtime.
+    accumulate_reasoning: true
+    # In-flight requests a pinned slot may carry before sticky routing re-balances,
+    # keyed by worker_type (the sglang_replicas group names).
+    rollout_worker_load_threshold:
+      regular: 32
+      # Used when PD disaggregation is enabled. Prefill and decode are set separately
+      # because the two pools can use different parallelism and different replica
+      # counts, so the number of requests one engine can carry differs between them.
+      prefill: 32
+      decode: 16
+    proxy_timeout_seconds: 1800
+    abort_timeout_seconds: 600
+    max_connections: 512  # a PD pair spends one permit but opens two connections
+    # R3 only. Processes that parse /generate bodies and decode routed experts off the
+    # router event loop; 0 decodes inline.
+    r3_decode_workers: 0
+    # Idle keep-alive (s). Each client value must be >= 10s below its server's (checked at startup).
+    agent_client_keepalive_seconds: 10    # agent -> router pool
+    agent_server_keepalive_seconds: 30    # router's HTTP server, facing agents
+    rollout_client_keepalive_seconds: 10  # router -> SGLang pool; server side: SGLANG_TIMEOUT_KEEP_ALIVE
+    middleware:
+      parser:
+
+  tokenizer:
+    # Path to a Jinja2 chat-template file that overrides the tokenizer's built-in template.
+    # Relative paths resolve against this conf/ directory (e.g. chat_template/my_model.jinja,
+    # a file you add yourself); absolute paths are used as-is.
+    # Null (default): keep the tokenizer's own chat template.
+    custom_chat_template_path: null
+    # Extra kwargs passed to apply_chat_template. Use enable_thinking: true/false to control
+    # thinking mode. Empty (default): keep the tokenizer's own behavior.
+    generation_prompt_kwargs: {}
+    manager:
+      mode: thread
+      num_workers: 8
+
+tracking:
+  project_name: "default"
+  experiment_name: "default"
+  tracking_backend: "console"
+  mlflow_tracking_uri: ""
+  # wandb backend settings. Most keys are passed verbatim to wandb.Settings() 
+  # (and thus take effect in wandb.init).
+  wandb_args:
+    base_url: null
+    api_key: null
+    # W&B run mode, only two options:
+    #   "shared"  - upload to a W&B server in real-time; multiple processes can
+    #               log to a single run. Requires base_url and api_key, plus
+    #               W&B SDK >= 0.19.9 and W&B Server >= 0.68.
+    #   "offline" - data is stored locally.
+    mode: "shared"
+
+megatron:
+  model:
+    bf16: true
+    fp16: false
+    fp8: null
+    fp8_recipe: null
+    fp8_param: false
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 1
+    cp_partition_mode: zigzag
+    max_seqlen_per_dp_cp_rank: ${trainer.max_tokens_per_gpu}  # only to pass MCore's sequence_packing_scheduler check
+    expert_model_parallel_size: 1
+    expert_tensor_parallel_size: null
+    overlap_p2p_comm: false
+    moe_grouped_gemm: true
+    moe_shared_expert_overlap: false
+    #recompute_granularity: full # selective|full
+    #recompute_method: uniform
+    #recompute_num_layers: 1
+  ddp_config:
+    use_distributed_optimizer: true
+    overlap_param_gather: false
+    overlap_grad_reduce: false
+    grad_reduce_in_fp32: true
+  optimizer:
+    lr: 1.0e-6
+    weight_decay: 0.01
+    optimizer_cpu_offload: false
+    optimizer_offload_fraction: 1.0
+    # chunked optimizer state offload
+    chunked_optimizer_state_offload: false
+    optimizer_state_offload_fraction: 1.0
+    optimizer_state_offload_chunk_size_mb: 1024
+  scheduler:
+    lr_warmup_steps: 0
+    lr_decay_steps: 1
+    lr_decay_style: constant
+    wd_incr_steps: 0
+    wd_incr_style: constant
+  keep_fp32_weights: {}
+    # Keys are substrings matched against parameter names (fuzzy match).
+    # Values indicate whether the layer's output should also remain FP32.
+    # output_layer: true
+  optimizer_sharding_type: "dp_reshardable" # dp_reshardable|fully_reshardable
+
+# PPO critic (value model). Always co-located with the actor on the same GPUs
+# and uses the same megatron.model / megatron.ddp_config parallelism.
+critic:
+  enable: false               # requires algorithm.advantage_estimator=gae; one Segment per trajectory
+  # Replace megatron.optimizer / megatron.scheduler for the critic; nothing is
+  # inherited from the actor. Unset derived fields (optimizer.min_lr;
+  # scheduler.max_lr/min_lr/init_lr/start_wd/end_wd) follow the critic's own
+  # lr / weight_decay.
+  optimizer:
+    lr: 1.0e-6
+    weight_decay: 0.01
+    optimizer_cpu_offload: false
+    optimizer_offload_fraction: 1.0
+    # chunked optimizer state offload
+    chunked_optimizer_state_offload: false
+    optimizer_state_offload_fraction: 1.0
+    optimizer_state_offload_chunk_size_mb: 1024
+  scheduler:
+    lr_warmup_steps: 0
+    lr_decay_steps: 1
+    lr_decay_style: constant
+    wd_incr_steps: 0
+    wd_incr_style: constant
+  critic_warmup: 0            # steps <= critic_warmup train only the critic (actor is not trained or saved)
+  value_head_init_std: 0.02   # std of the value head's normal init (bias starts at 0)
+
+opd:
+  enable: false
+  pg_ratio: 0.0 # L = (1-gkd_ratio)*[A - pg_ratio*KL_token] + gkd_ratio*L_GKD
+  gkd_ratio: 0.0
+  pg_kl_method: k1 # k1|topk_kl|full_kl|topk_jsd|full_jsd
+  gkd_kl_method: topk_kl # k2|k3|topk_kl|full_kl|topk_jsd|full_jsd
+  topk: 256
+  teacher_nodes: 1
+  teacher_gpus_per_node: 8
+  teachers: []
+    #- name: "math_expert"
+    #  # Always required: the Megatron model structure comes from its config.json.
+    #  hf_path: /path/to/math_model
+    #  # Optional. One concrete dist_ckpt dir, preferred over hf_path's weights.
+    #  dist_ckpt_path: /path/to/run/train_step_100/dist_ckpt
+  model:
+    bf16: true
+    fp16: false
+    fp8: null
+    fp8_recipe: null
+    fp8_param: false
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 1
+    cp_partition_mode: zigzag
+    max_seqlen_per_dp_cp_rank: ${trainer.max_tokens_per_gpu}  # only to pass MCore's sequence_packing_scheduler check
+    expert_model_parallel_size: 1
+    expert_tensor_parallel_size: null
+    overlap_p2p_comm: false
+    moe_grouped_gemm: true
+  memory_pool:
+    backend: null
+  env_vars:
+    # Inject per-rank env vars into the teacher worker Ray actors (runtime_env).
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+
+algorithm:
+  advantage_estimator: grpo # grpo|gae (gae = PPO, requires critic.enable)
+  advantage_norm_mode: group_zscore # none|group_mean|group_zscore (grpo only; ignored by gae)
+  use_masked_whiten: false # whiten advantages over all response tokens of the step (any estimator)
+  policy_loss: grpo # grpo|gspo|ppo (ppo = the grpo clipped surrogate)
+  ppo:                     # used when advantage_estimator=gae
+    value_clip: 0.2        # clip range of the critic value loss around old values
+    gamma: 1.0             # GAE discount
+    lam: 1.0               # GAE lambda
+  loss_agg_mode: token-mean # token-mean|seq-mean-token-mean
+  is_correction:
+    enable: false
+    action: clip # clip|mask
+    level: token # token|sequence|geometric
+    lower_bound: ??? # 0.5 for token-level clipping, 0.9999 for geometric-level clipping
+    upper_bound: ??? # 2 for token-level clipping, 1.0001 for geometric-level clipping
+
+  opsm:
+    enable: false
+    delta: 0.1 # sequence-level KL threshold; drop seq when adv<0 AND seq_kl>delta
+
+  m2po:
+    enable: false
+    threshold: 0.04
+  entropy_coef: 0.0
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.28
+  clip_ratio_c: 10.0
+  ref_kl:                  # Reference-model KL penalty (KL(π_θ ‖ π_ref)).
+    enable: false
+    coef: 0.001
+    kl_type: k3            # k1|k2|k3
+    use_unbiased_kl: false # multiply per-token KL by IS ratio exp(log_probs - old_log_probs) (DeepSeek-V3.2)
+    update_interval: -1    # N <=0 ref frozen; N=refresh ref from current policy every N steps (ref<-actor)
+
+trainer:
+  backend: megatron
+  num_nodes: 1
+  num_gpus_per_node: 8
+  use_rollout_log_probs: false
+  use_rollout_routing_replay: false
+  use_fp32_lm_head: false
+  # Forward-only train worker: skip DDP (no grad buffer) and the optimizer/scheduler.
+  # The worker only holds weights and syncs them to the rollout engines, so it never
+  # runs backward. Use for rollout-only / inference-only runs to avoid the (large)
+  # gradient buffer allocation. Must be false for any run that trains.
+  forward_only: false
+  temperature: 1.0
+  mini_batch_size: 64    # num_prompts_per_step x num_trajectories_per_prompt / mini_batch_size = num_mini_batch
+  micro_batch_size: 8
+  max_tokens_per_gpu: 16440
+  use_dynamic_batch_size: false
+  # Enable bit-wise reproducible training: forces deterministic NCCL/TransformerEngine/cuBLAS kernels.
+  # Slower; use for debugging / precision alignment, not production.
+  deterministic_mode: false
+  nccl_timeout_minutes: null
+  gloo_timeout_minutes: null
+  save_freq: -1
+  async_save: true
+  save_checkpoint: true   # Save distributed checkpoint.
+  save_hf: false          # Also export HuggingFace-format weights to train_step_{step}/hf_model.
+  # QAT against a rollout serving the checkpoint's own block-scaled FP8/MXFP4 format
+  # (coda/backends/megatron/qat.py; recipes in conf/dsv41_flash/). Formats are read from the
+  # hf_model_path checkpoint; weight sync (and save_hf) re-encode into that format whenever the
+  # checkpoint is quantized, independent of this switch. true: snap the quantized weights onto the
+  # grid after every optimizer step and fake-quant the inputs of the linears the rollout runs as W8A8.
+  qat: false
+  # Rounding of the QAT weight snap. threshold: fixed per-element thresholds, so on-grid weights
+  # (every quantized checkpoint) move with small RL updates; nearest: round-to-nearest, which
+  # freezes MXFP4 experts at lr ~1e-6 (kept for A/B).
+  qat_weight_rounding: threshold
+  env_vars:
+    # Inject per-rank env vars into the train worker Ray actors (runtime_env).
+    PYTORCH_ALLOC_CONF: expandable_segments:True
