@@ -53,6 +53,7 @@ Chat agent over live EDGAR data — latest 8-Ks, any form type (10-K, 10-Q, 13D,
 - **`london-venues-finder/`** — a lightweight applied-agent demo.
 - **`AgenticRL-CUDA-kernels/`** — a provenance-gated RL environment for GPU kernels: the policy writes **Triton** (`@triton.jit`), **TileLang** (`@T.prim_func`) and **cuTile** (`@ct.kernel`) kernels (plus CUDA C++ and CuTe DSL), with GEMM matmuls authored as `tl.dot` / `T.gemm` / `ct.mma` tiles. The shipped, H200-validated examples are element-wise axpby; a GEMM kernel is not yet implemented.
   - Device time is split into agent / library / Torch / memory. **cuBLAS, cuDNN and CUTLASS time** counts as library time toward the 90% gate only on the CUDA backend, and against it on Triton, TileLang, cuTile and CuTe DSL. **CUTLASS element-wise kernels written in CuTe DSL** (symbols `kernel_cutlass_<fn>_…`) are still credited as agent-authored work.
+- **`async-agenticRL-Ray-TIM-R3/`** — an imported copy of Baidu's [LoongSage](https://github.com/baidu-baige/LoongSage) (Apache-2.0): an asynchronous agentic RL framework for LLMs that runs on Ray, trains with **Megatron-Core** and does rollouts with **SGLang**. It came in with `git subtree`, so the upstream history is kept; pull upstream changes with `git subtree pull --prefix=async-agenticRL-Ray-TIM-R3 https://github.com/baidu-baige/LoongSage.git main`.
 
 > **New agents require zero code.** Drop a `.md` definition into `agents/` and it is auto-registered at server startup and appears in the chat UI dropdown.
 
