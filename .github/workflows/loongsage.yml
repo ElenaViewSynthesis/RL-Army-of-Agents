@@ -1,0 +1,60 @@
+name: LoongSage unit tests
+
+# CPU unit tests for async-agenticRL-Ray-TIM-R3 (LoongSage). Adapted from the
+# upstream workflow at async-agenticRL-Ray-TIM-R3/.github/workflows/ci.yml,
+# which GitHub never runs because it is not at the repository root.
+# The "ci" extra is the CPU-installable subset; tests that need the GPU stack
+# (megatron-core, transformer-engine, sglang) skip via pytest.importorskip.
+# The Modal sandbox tests use an in-memory fake, so the modal SDK is not needed.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'async-agenticRL-Ray-TIM-R3/**'
+      - '.github/workflows/loongsage.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'async-agenticRL-Ray-TIM-R3/**'
+      - '.github/workflows/loongsage.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit tests (CPU)
+    # Pinned, as upstream: setup-python has no 3.12.3 build for ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: async-agenticRL-Ray-TIM-R3
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: async-agenticRL-Ray-TIM-R3/pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[ci]"
+
+      - name: Run unit tests
+        run: python -m pytest tests/ut -q -ra
+
+      - name: Fail if anything errored during collection
+        # A collection error is reported as an error, not a failure, and is easy
+        # to miss in a long log; make it explicit.
+        run: python -m pytest tests/ut --collect-only -q
