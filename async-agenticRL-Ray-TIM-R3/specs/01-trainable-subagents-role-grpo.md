@@ -16,6 +16,7 @@ Read before writing any code:
 - `coda/algorithms/advantage.py` (`grpo_advantage`, `_group_normalize`) and `coda/algorithms/registry.py`
 - `coda/agentflow/agent/gsm8k/gsm8k_agent.py`, `coda/reward/functions/gsm8k.py`, `coda/agentflow/agent/base_agent.py`, `coda/reward/reward.py`
 - `conf/default.yaml`, `conf/qwen3_4b/dapo_h800_1node.yaml`, `docs/en/fully-async-mode.md`
+- `references/trl_async_grpo_s3_aggregation/` (TRL's multi-agent AsyncGRPO team example, for the `trl_async_grpo.enable` backend in §5)
 - Tests to keep green: `tests/ut/agentflow/test_parser.py`, `test_router.py`, `test_agent_flow.py`, `tests/ut/algorithms/test_advantage.py`, `tests/ut/data_factory/`
 
 ## 1. Current behaviour you are changing (verified in the code)
@@ -206,7 +207,9 @@ Put the plotting script in `tools/army/plot.py`; it reads exported metrics (MLfl
 
 Goal: the same task (dataset, planner/worker agent logic, team reward) trained by `trl.AsyncGRPOTrainer` as an external baseline. It uses vLLM + FSDP2 instead of SGLang + Megatron.
 
-Facts to build on. They are taken from TRL v1.20 (`docs/source/async_grpo_trainer.md` and `examples/async_grpo_s3_aggregation/async_grpo_s3_aggregation.py`); verify them against the TRL version you install and pin it:
+Reference implementation: `references/trl_async_grpo_s3_aggregation/` in this repository, an unchanged copy of TRL's multi-agent team example (`examples/async_grpo_s3_aggregation`) taken from TRL `main` at commit `d2e3f00` (2026-12-30); see its `SOURCE.md`. Read `README.md`, `async_grpo_s3_aggregation.py` (`TeamRolloutLoop`, `TeamTrainer`) and `harness/team.py` before writing the backend, and model `RouterRolloutLoop` on `TeamRolloutLoop`. That copy may use APIs newer than the latest TRL release; pin a TRL version (a release, or that commit) whose `AsyncRolloutLoop`, `Rollout` and `TurnRecord` match it, and record the pin in `pyproject.toml`. Do not import from `references/`; it is reading material only.
+
+Facts to build on. They are taken from TRL v1.20 (`docs/source/async_grpo_trainer.md`) and the reference copy above; verify them against the TRL version you install and pin it:
 
 - `from trl import AsyncGRPOConfig, AsyncGRPOTrainer` and `from trl.trainer.async_grpo_trainer import AsyncRolloutLoop, Rollout, TurnRecord`
 - Generation always runs on a separate `vllm serve` with `--weight-transfer-config '{"backend": "nccl"}'` and `--logprobs-mode processed_logprobs`. There is no colocate mode.
