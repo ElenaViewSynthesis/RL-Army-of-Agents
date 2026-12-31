@@ -1,0 +1,117 @@
+# @package _global_
+#
+# mini-swe-agent on R2E-Gym with Qwen3-4B-Instruct-2507, in one 2-GPU Modal container,
+# every tool call running in its own Modal Sandbox (sandbox.type: modal).
+#
+# A pipeline check rather than a recipe for SWE scores: a 4B model solves few R2E-Gym
+# tasks. The 30B-A3B recipe is qwen3_coder_30b_a3b/mini_swe_h20_4node.
+#
+# Sizing: 4 prompts x 10 trajectories = 40 per step. Each GPU holds one SGLang engine
+# (~48 GB of KV cache, ~320k tokens), so the two engines cover 40 trajectories at the
+# full 16k length. Training is TP1/DP2 with the optimizer state on the CPU, ~35-40 GB
+# per GPU (estimates; see examples/modal/README.md). To scale up, raise --gpus and
+# the num_gpus_per_node fields together.
+#
+# Launch through the Modal launcher, which fills hf_model_path and prompt_data_path:
+#   modal run examples/modal/loongsage_modal.py::download --preset mini-swe
+#   modal run --detach examples/modal/loongsage_modal.py::main --preset mini-swe
+#
+# R2E-Gym images are pulled into Modal the first time each one is used, so the first
+# step is slow; later steps reuse Modal's image cache.
+
+defaults:
+  - /default
+  - _self_
+
+checkpoint_path: ./checkpoints
+hf_model_path: ???
+colocate: true
+total_steps: 50
+log_level: INFO
+
+data_source:
+  sandbox:
+    type: modal
+    app_name: loongsage-sandboxes
+    # One sandbox per trajectory in flight: 4 prompts x 10 trajectories.
+    max_concurrency: 40
+    working_dir: /testbed
+    command_exec_timeout_seconds: 300
+    sandbox_creation_timeout_seconds: 600
+    # Hard cap per sandbox, so a crashed trainer cannot leave them running.
+    sandbox_lifetime_seconds: 7200
+    cpu: 1
+    memory_mb: 4096
+    # Same symlink the k8s backend creates for R2E-Gym images.
+    post_create_commands:
+      - "ln -sf /testbed/.venv /root/.venv"
+  dataset:
+    prompt_data_path: ???
+    data_pre_processor: r2e_gym
+    input_key: prompt
+    label_key: label
+    metadata_key: metadata
+  agent:
+    name: mini-swe
+    step_limit: 30
+    request_timeout: 1200
+    max_consecutive_format_errors: 10
+    shell_prefix: "source /root/.bashrc >/dev/null 2>&1 || true; export PATH=/testbed/.venv/bin:/opt/miniconda3/envs/testbed/bin:/root/.local/bin:$PATH; "
+  reward:
+    name: r2e_gym
+  num_trajectories_per_prompt: 10
+  num_prompts_per_step: 4
+  max_response_len_per_trajectory: 16384
+
+rollout:
+  retry_limit: 5
+  num_gpus_per_node: 2
+  sglang_replicas:
+    regular:
+      num_nodes: 1
+      num_gpus_per_replica: 1   # 2 TP1 engines, one per GPU
+  sglang_args:
+    mem_fraction_static: 0.7
+    disable_cuda_graph: false
+
+agentflow:
+  dump_trajectory_path: "log/trajectories"
+  router:
+    proxy_timeout_seconds: 1800
+
+trainer:
+  num_gpus_per_node: 2
+  num_nodes: 1
+  # = 40 trajectories per step: one optimizer step per rollout step. The trainer
+  # requires num_prompts_per_step % (dp_size * num_mini_batch) == 0: 4 % (2 * 1).
+  mini_batch_size: 40
+  micro_batch_size: 1
+  max_tokens_per_gpu: 16384
+  use_dynamic_batch_size: true
+
+megatron:
+  model:
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 1
+    expert_model_parallel_size: 1
+    expert_tensor_parallel_size: 1
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+  optimizer:
+    lr: 1.0e-6
+    optimizer_cpu_offload: true
+
+algorithm:
+  advantage_estimator: grpo
+  advantage_norm_mode: group_zscore
+  policy_loss: grpo
+  loss_agg_mode: token-mean
+  is_correction:
+    enable: true
+    action: mask
+    level: token
+    lower_bound: 0.5
+    upper_bound: 2
