@@ -1,0 +1,158 @@
+# @package _global_
+# Qwen3.6-35B-A3B long-context SWE (mini-swe / R2E-Gym) on one 8x H100 80 GB node (a Modal
+# container), colocated rollout + training, with expert, sequence and context parallelism.
+# Trajectories run up to 128k tokens.
+#
+# Model. Qwen3_5MoeForConditionalGeneration (model_type qwen3_5_moe): 40 layers in a 3:1 pattern
+# of gated DeltaNet (linear attention) and full attention, 256 routed experts (top-8) plus a
+# shared expert, hidden 2048, vocab 248320, mRoPE, a vision tower, and 262144 max positions.
+# Megatron-Bridge at the pinned commit (17530a274) has Qwen35VLMoEBridge for it, and SGLang at
+# b7b58a5153 has python/sglang/srt/models/qwen3_5.py.
+#
+# Weights: BF16, not FP8. The processor is the same either way: every processor file
+# (tokenizer.json, tokenizer_config.json, vocab.json, merges.txt, chat_template.jinja,
+# preprocessor_config.json, video_preprocessor_config.json) has the same hash in
+# Qwen/Qwen3.6-35B-A3B and Qwen/Qwen3.6-35B-A3B-FP8, so
+#     AutoProcessor.from_pretrained("Qwen/Qwen3.6-35B-A3B-FP8")
+# returns exactly the processor this recipe uses. The FP8 *weights* cannot be the training or
+# serving checkpoint here. They are e4m3 in 128x128 blocks with BF16 `weight_scale_inv` scales,
+# and LoongSage's quantized-checkpoint path (coda/utils/quant_formats.py, infer_scheme) only
+# handles power-of-two scales (e8m0, or fp32 with scale_fmt ue8m0). Every trained tensor would
+# be an "unsupported quantized layout", so weight sync could not re-encode the FP8 format the
+# rollout would be serving. Training and rollout both use the BF16 checkpoint instead.
+#
+# 1. Download (into the Modal volume when running on Modal):
+#      hf download Qwen/Qwen3.6-35B-A3B --local-dir /vol/models/Qwen3.6-35B-A3B
+#      hf download R2E-Gym/R2E-Gym-Subset --repo-type=dataset --local-dir /vol/datasets/R2E-Gym-Subset
+#
+# 2. Launch:
+#      bash examples/start.sh qwen3.6_35b_a3b/swe_long_ctx_h100_1node \
+#        hf_model_path=/vol/models/Qwen3.6-35B-A3B \
+#        data_source.dataset.prompt_data_path=/vol/datasets/R2E-Gym-Subset
+#
+# Not yet run. Before a full run, do a 2-step smoke run with total_steps=2 and check:
+#   - peak memory on every GPU (the estimate below is not measured);
+#   - that the rollout returns meta_info.routed_experts for this vision-language architecture
+#     (R3 is on). If it does not, the first training step fails; set
+#     trainer.use_rollout_routing_replay=false and keep IS correction;
+#   - that `train/is_approx_k3_kl` is small at step 1 (it confirms CP + mRoPE position ids match
+#     the rollout).
+defaults:
+  - /default
+  - _self_
+
+checkpoint_path: "./checkpoints"
+hf_model_path: ???
+colocate: true
+total_steps: 200
+log_level: INFO
+
+data_source:
+  sandbox:
+    type: modal                    # coda/custom/modal_sandbox.py; use k8s/docker off Modal
+    app_name: loongsage-sandboxes
+    max_concurrency: 64            # one sandbox per trajectory in flight (8 prompts x 8 below)
+    working_dir: /testbed
+    command_exec_timeout_seconds: 600
+    sandbox_creation_timeout_seconds: 600
+    sandbox_lifetime_seconds: 14400
+    cpu: 1
+    memory_mb: 4096
+    post_create_commands:
+      - "ln -sf /testbed/.venv /root/.venv"
+  dataset:
+    prompt_data_path: ???
+    data_pre_processor: r2e_gym
+    input_key: prompt
+    label_key: label
+    metadata_key: metadata
+  agent:
+    name: mini-swe
+    step_limit: 100                # long horizons are what fill the 128k context
+    request_timeout: 1800
+    max_consecutive_format_errors: 10
+    shell_prefix: "source /root/.bashrc >/dev/null 2>&1 || true; export PATH=/testbed/.venv/bin:/opt/miniconda3/envs/testbed/bin:/root/.local/bin:$PATH; "
+  reward:
+    name: r2e_gym
+  num_prompts_per_step: 8
+  num_trajectories_per_prompt: 8   # 64 trajectories per step
+  # Response tokens per trajectory (all model turns). Prompt + tool outputs + responses must stay
+  # within rollout.sglang_args.context_length and the training budget below (131072 tokens).
+  max_response_len_per_trajectory: 98304
+
+rollout:
+  num_gpus_per_node: 8
+  retry_limit: 3
+  sglang_replicas:
+    regular:
+      num_nodes: 1
+      num_gpus_per_replica: 4      # 2 engines x TP4: about 17.5 GB of bf16 weights per GPU
+  sglang_args:
+    context_length: 131072         # the model allows 262144; 131072 matches the training budget
+    mem_fraction_static: 0.6
+    disable_cuda_graph: false
+  sampler:
+    timeout: 14400
+  use_fault_tolerance: true
+
+agentflow:
+  dump_trajectory_path: "log/trajectories"
+  router:
+    proxy_timeout_seconds: 3600
+  tokenizer:
+    generation_prompt_kwargs:
+      enable_thinking: true
+
+trainer:
+  num_gpus_per_node: 8
+  num_nodes: 1
+  mini_batch_size: 64              # one optimizer step per rollout step (64 % 64 == 0; 8 % (dp 1 x 1) == 0)
+  micro_batch_size: 1
+  # Per-GPU token budget. With CP the per-micro-batch budget is max_tokens_per_gpu x
+  # context_parallel_size (coda/backends/megatron/data.py) = 32768 x 4 = 131072, so one full
+  # 128k trajectory fits in one micro-batch, split 32k tokens per CP rank.
+  max_tokens_per_gpu: 32768
+  use_dynamic_batch_size: true
+  use_rollout_routing_replay: true # R3: MoE expert choices replayed from rollout
+  use_fp32_lm_head: true
+
+megatron:
+  model:
+    # 8 GPUs = TP 2 x CP 4 x PP 1 (DP 1). Experts: EP 8 x ETP 1, so 32 of the 256 experts per GPU.
+    tensor_model_parallel_size: 2  # LoongSage enables sequence_parallel automatically when TP > 1
+    pipeline_model_parallel_size: 1
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 4       # long context: each rank holds 1/4 of every sequence
+    cp_partition_mode: zigzag
+    # Gated DeltaNet under CP. headwise splits linear-attention heads across CP ranks and is the
+    # mode Transformer Engine's GDN kernel requires. TP x CP = 8 divides the 32 value heads and
+    # the 16 key heads.
+    linear_cp_mode: headwise
+    expert_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+  optimizer:
+    lr: 1.0e-6
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 1
+  # Memory (estimate, not measured; worked out in README.md next to this file). As written this
+  # recipe likely does NOT fit an 80 GB H100: about 106 GiB per GPU at the loss step. About 5.5B
+  # params per GPU give 10.2 GiB of bf16 weights and 20.4 GiB of fp32 grads, logits for 32k
+  # tokens x vocab/TP in fp32 are 15.2 GiB, and the always-on entropy metric in
+  # coda/backends/megatron/loss.py briefly adds about 49 GiB of logit-sized copies.
+  # use_fp32_lm_head: false brings the peak to about 75.7 GiB; computing that metric in no-grad
+  # chunks (a code change) brings it to about 56.7 GiB.
+
+algorithm:
+  advantage_estimator: grpo
+  advantage_norm_mode: group_zscore
+  policy_loss: grpo
+  loss_agg_mode: token-mean
+  is_correction:
+    enable: true
+    action: mask
+    level: token
+    lower_bound: 0.5
+    upper_bound: 2
