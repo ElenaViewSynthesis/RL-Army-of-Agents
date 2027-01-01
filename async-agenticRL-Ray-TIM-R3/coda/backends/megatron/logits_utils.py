@@ -29,6 +29,7 @@ from megatron.core import parallel_state as mpu
 from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
 
 from coda.backends.megatron.cp_utils import CPPartitionMode, gather_and_slice_response
+from coda.utils.vocab_parallel_entropy import ENTROPY_CHUNK_TOKENS, vocab_parallel_entropy_no_grad
 
 
 def compute_topk(
@@ -194,6 +195,33 @@ def compute_entropy(
     logits = logits.contiguous()
     entropy = _VocabParallelEntropy.apply(logits, tp_group)
 
+    return gather_and_slice_response([entropy], total_lengths, response_lengths, cp_partition_mode)
+
+
+def compute_entropy_no_grad(
+    total_lengths: list[int],
+    response_lengths: list[int],
+    output_tensor: torch.Tensor,
+    temperature: float = 1.0,
+    cp_partition_mode: CPPartitionMode = "zigzag",
+    chunk_tokens: int = ENTROPY_CHUNK_TOKENS,
+) -> list[torch.Tensor]:
+    """Per-sample response-only entropy, as a metric: no autograd, ``output_tensor`` left untouched.
+
+    Same result as :func:`compute_entropy` (in float32), without its logit-sized temporaries:
+    the entropy is computed a chunk of ``chunk_tokens`` tokens at a time
+    (:func:`coda.utils.vocab_parallel_entropy.vocab_parallel_entropy_no_grad`), so no clone of
+    the logits is needed. Use it only where the entropy does not enter the loss; where it does
+    (``entropy_coef != 0``), use :func:`compute_entropy`.
+
+    Args:
+        cp_partition_mode: Must match the model's ``TransformerConfig.cp_partition_mode``.
+        chunk_tokens: Tokens per chunk; it bounds the temporary memory.
+    """
+    logits = output_tensor.squeeze(0) if output_tensor.dim() == 3 else output_tensor
+    entropy = vocab_parallel_entropy_no_grad(
+        logits, mpu.get_tensor_model_parallel_group(), temperature=temperature, chunk_tokens=chunk_tokens,
+    )
     return gather_and_slice_response([entropy], total_lengths, response_lengths, cp_partition_mode)
 
 

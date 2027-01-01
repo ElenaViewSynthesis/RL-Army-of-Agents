@@ -291,3 +291,94 @@ class TestValueLoss:
         loss, _, metrics = self._run(monkeypatch, vpred, batch, cp_size=2)
         assert metrics["train/value_loss"] == pytest.approx(0.5)
         assert loss.item() == pytest.approx(1.0)
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Entropy metric: chunked no-grad path vs the autograd path
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestEntropyForLoss:
+    """_compute_entropy_for_loss picks the path by entropy_coef, and both paths agree."""
+
+    @staticmethod
+    def _batch(lengths=((7, 4), (5, 2))):
+        return {
+            "total_lengths": [t for t, _ in lengths],
+            "response_lengths": [r for _, r in lengths],
+        }
+
+    @staticmethod
+    def _output(total_tokens=12, vocab=29, seed=0):
+        g = torch.Generator().manual_seed(seed)
+        return (torch.randn(1, total_tokens, vocab, generator=g) * 3).requires_grad_(True)
+
+    @pytest.fixture
+    def single_rank(self, monkeypatch):
+        """TP 1 and CP 1 without a process group: all-reduces are the identity on one rank."""
+        import coda.backends.megatron.cp_utils as cpu
+        import coda.backends.megatron.logits_utils as lu
+
+        group = object()
+        lu_mpu = MagicMock()
+        lu_mpu.get_tensor_model_parallel_group.return_value = group
+        cpu_mpu = MagicMock()
+        cpu_mpu.get_context_parallel_world_size.return_value = 1
+        monkeypatch.setattr(lu, "mpu", lu_mpu)
+        monkeypatch.setattr(cpu, "mpu", cpu_mpu)
+        monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+        return lu
+
+    def test_coef_zero_uses_no_grad_path_without_clone(self, monkeypatch):
+        no_grad = MagicMock(return_value=["ng"])
+        with_grad = MagicMock(return_value=["g"])
+        monkeypatch.setattr(_loss_mod, "compute_entropy_no_grad", no_grad)
+        monkeypatch.setattr(_loss_mod, "compute_entropy", with_grad)
+        out = self._output()
+        result = _loss_mod._compute_entropy_for_loss(self._batch(), out, 1.0, "zigzag", 0.0)
+        assert result == ["ng"]
+        with_grad.assert_not_called()
+        assert no_grad.call_args.args[2] is out  # read in place, no clone
+
+    def test_coef_nonzero_uses_autograd_path_on_a_clone(self, monkeypatch):
+        no_grad = MagicMock(return_value=["ng"])
+        with_grad = MagicMock(return_value=["g"])
+        monkeypatch.setattr(_loss_mod, "compute_entropy_no_grad", no_grad)
+        monkeypatch.setattr(_loss_mod, "compute_entropy", with_grad)
+        out = self._output()
+        result = _loss_mod._compute_entropy_for_loss(self._batch(), out, 1.0, "zigzag", 0.01)
+        assert result == ["g"]
+        no_grad.assert_not_called()
+        passed = with_grad.call_args.args[2]
+        assert passed is not out
+        assert torch.equal(passed.detach(), out.detach())
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_no_grad_path_matches_autograd_path(self, single_rank, temperature):
+        lu = single_rank
+        out = self._output()
+        before = out.detach().clone()
+        batch = self._batch()
+        expected = lu.compute_entropy(
+            batch["total_lengths"], batch["response_lengths"], out.clone(), temperature,
+        )
+        got = lu.compute_entropy_no_grad(
+            batch["total_lengths"], batch["response_lengths"], out, temperature, chunk_tokens=5,
+        )
+        assert torch.equal(out.detach(), before)
+        assert [g.shape for g in got] == [e.shape for e in expected] == [(4,), (2,)]
+        for g, e in zip(got, expected):
+            assert not g.requires_grad
+            torch.testing.assert_close(g, e.detach().float(), rtol=1e-5, atol=1e-5)
+
+    def test_no_grad_path_matches_autograd_path_with_neg_inf_padding(self, single_rank):
+        lu = single_rank
+        out = self._output().detach()
+        out[..., -4:] = float("-inf")
+        batch = self._batch()
+        expected = lu.compute_entropy(batch["total_lengths"], batch["response_lengths"], out.clone())
+        got = lu.compute_entropy_no_grad(batch["total_lengths"], batch["response_lengths"], out, chunk_tokens=3)
+        for g, e in zip(got, expected):
+            assert torch.isfinite(g).all()
+            torch.testing.assert_close(g, e.float(), rtol=1e-5, atol=1e-5)
