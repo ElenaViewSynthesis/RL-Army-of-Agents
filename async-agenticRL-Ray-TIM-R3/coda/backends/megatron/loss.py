@@ -20,7 +20,7 @@ from omegaconf import DictConfig
 from coda.algorithms.policy_loss import compute_policy_loss
 from coda.algorithms.kl_policy import compute_approx_kl
 from coda.backends.megatron.kl_ctx import KLCtx
-from coda.backends.megatron.logits_utils import compute_entropy, compute_log_probs
+from coda.backends.megatron.logits_utils import compute_entropy, compute_entropy_no_grad, compute_log_probs
 from coda.algorithms.off_policy_seq_masking import compute_opsm_mask
 from coda.utils.types import RolloutBatch
 from coda.backends.megatron.cp_utils import (
@@ -66,6 +66,34 @@ def _aggregate_loss(
 # ════════════════════════════════════════════════════════════════════════
 
 
+def _compute_entropy_for_loss(
+    batch: RolloutBatch,
+    output_tensor: torch.Tensor,
+    temperature: float,
+    cp_partition_mode: str,
+    entropy_coef: float,
+) -> list[torch.Tensor]:
+    """Per-trajectory response entropy for the loss step.
+
+    With ``entropy_coef == 0`` the entropy is only the ``train/entropy`` metric: it is computed
+    without autograd, a chunk of tokens at a time, reading ``output_tensor`` in place. This must
+    run before :func:`compute_log_probs`, which writes into ``output_tensor``.
+    Otherwise the entropy is a loss term and keeps the autograd path, whose forward and backward
+    write into their input, hence the clone.
+    """
+    if entropy_coef == 0.0:
+        return compute_entropy_no_grad(
+            batch["total_lengths"], batch["response_lengths"],
+            output_tensor, temperature,
+            cp_partition_mode=cp_partition_mode,
+        )
+    return compute_entropy(
+        batch["total_lengths"], batch["response_lengths"],
+        output_tensor.clone(), temperature,
+        cp_partition_mode=cp_partition_mode,
+    )
+
+
 def loss_function(
     config: DictConfig,
     batch: RolloutBatch,
@@ -101,16 +129,14 @@ def loss_function(
 
     # Always compute entropy: reported as a metric in every mode and reused as
     # the entropy-loss term when entropy_coef != 0.
-    entropy_list = compute_entropy(
-        batch["total_lengths"], batch["response_lengths"],
-        output_tensor.clone(), temperature,
-        cp_partition_mode=cp_partition_mode,
+    entropy_coef = config.algorithm.entropy_coef
+    entropy_list = _compute_entropy_for_loss(
+        batch, output_tensor, temperature, cp_partition_mode, entropy_coef,
     )
     entropy_sum = (torch.cat(entropy_list) * torch.cat(loss_masks)).sum().item()
     reported_metrics["train/entropy"] = entropy_sum
     collected["entropy"] = entropy_list
 
-    entropy_coef = config.algorithm.entropy_coef
     rl_loss = torch.tensor(0.0, device=output_tensor.device)
     gkd_loss = torch.tensor(0.0, device=output_tensor.device)
 
